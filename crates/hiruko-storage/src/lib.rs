@@ -76,9 +76,29 @@ impl Storage {
         .execute(&self.pool)
         .await?;
 
-        // Backfill column on existing SQLite DBs created before Phase 2.1
+        // Backfill column on existing SQLite DBs created before Phase 2.1 / Phase 4
         let _ = sqlx::query(
             "ALTER TABLE scoped_contracts ADD COLUMN last_scanned_utc INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN pay_to_submit INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN submission_fee_usd INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE scoped_contracts ADD COLUMN pay_to_submit INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE scoped_contracts ADD COLUMN submission_fee_usd INTEGER NOT NULL DEFAULT 0",
         )
         .execute(&self.pool)
         .await;
@@ -197,12 +217,14 @@ impl Storage {
         for p in programs {
             sqlx::query(
                 r#"
-                INSERT INTO bounty_programs (slug, project, max_bounty_usd, kyc_required, ecosystems, updated_date, first_seen_utc, last_seen_utc)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                INSERT INTO bounty_programs (slug, project, max_bounty_usd, kyc_required, pay_to_submit, submission_fee_usd, ecosystems, updated_date, first_seen_utc, last_seen_utc)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
                 ON CONFLICT(slug) DO UPDATE SET
                     project = excluded.project,
                     max_bounty_usd = excluded.max_bounty_usd,
                     kyc_required = excluded.kyc_required,
+                    pay_to_submit = excluded.pay_to_submit,
+                    submission_fee_usd = excluded.submission_fee_usd,
                     ecosystems = excluded.ecosystems,
                     updated_date = excluded.updated_date,
                     last_seen_utc = excluded.last_seen_utc
@@ -212,6 +234,8 @@ impl Storage {
             .bind(&p.project)
             .bind(p.max_bounty_usd)
             .bind(if p.kyc_required { 1i64 } else { 0i64 })
+            .bind(if p.pay_to_submit { 1i64 } else { 0i64 })
+            .bind(p.submission_fee_usd)
             .bind(&p.ecosystems)
             .bind(&p.updated_date)
             .bind(now)
@@ -230,12 +254,14 @@ impl Storage {
             }
             sqlx::query(
                 r#"
-                INSERT INTO scoped_contracts (chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl, first_seen_utc, last_seen_utc)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                INSERT INTO scoped_contracts (chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl, first_seen_utc, last_seen_utc)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
                 ON CONFLICT(chain, address) DO UPDATE SET
                     program_slug = excluded.program_slug,
                     project_name = excluded.project_name,
                     max_bounty_usd = excluded.max_bounty_usd,
+                    pay_to_submit = excluded.pay_to_submit,
+                    submission_fee_usd = excluded.submission_fee_usd,
                     description = excluded.description,
                     source_url = excluded.source_url,
                     last_seen_utc = excluded.last_seen_utc
@@ -246,6 +272,8 @@ impl Storage {
             .bind(&c.program_slug)
             .bind(&c.project_name)
             .bind(c.max_bounty_usd)
+            .bind(if c.pay_to_submit { 1i64 } else { 0i64 })
+            .bind(c.submission_fee_usd)
             .bind(&c.description)
             .bind(&c.source_url)
             .bind(&c.proxy_impl)
@@ -263,6 +291,8 @@ impl Storage {
                         slug: p.slug.clone(),
                         project: p.project.clone(),
                         max_bounty_usd: p.max_bounty_usd,
+                        pay_to_submit: p.pay_to_submit,
+                        submission_fee_usd: p.submission_fee_usd,
                         contracts_count: cnt,
                     });
                 }
@@ -275,6 +305,8 @@ impl Storage {
                         slug,
                         project: p.project.clone(),
                         max_bounty_usd: p.max_bounty_usd,
+                        pay_to_submit: p.pay_to_submit,
+                        submission_fee_usd: p.submission_fee_usd,
                         contracts: list,
                     });
                 }
@@ -287,19 +319,30 @@ impl Storage {
     pub async fn load_scoped_contracts(&self) -> Result<Vec<ScopedContract>> {
         let rows = sqlx::query_as::<
             _,
-            (String, String, String, String, i64, String, String, Option<String>),
+            (
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                String,
+                String,
+                Option<String>,
+            ),
         >(
             r#"
-            SELECT chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl
             FROM scoped_contracts
-            ORDER BY max_bounty_usd DESC
+            ORDER BY pay_to_submit ASC, max_bounty_usd DESC
             "#,
         )
         .fetch_all(&self.pool)
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (ch, addr, slug, proj, max_b, desc, url, impl_addr) in rows {
+        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr) in rows {
             if let Some(chain) = Chain::from_slug(&ch) {
                 out.push(ScopedContract {
                     chain,
@@ -307,6 +350,8 @@ impl Storage {
                     program_slug: slug,
                     project_name: proj,
                     max_bounty_usd: max_b,
+                    pay_to_submit: paid != 0,
+                    submission_fee_usd: fee_usd,
                     description: desc,
                     source_url: url,
                     proxy_impl: impl_addr,
@@ -319,20 +364,31 @@ impl Storage {
     pub async fn load_unscanned_contracts(&self) -> Result<Vec<ScopedContract>> {
         let rows = sqlx::query_as::<
             _,
-            (String, String, String, String, i64, String, String, Option<String>),
+            (
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                String,
+                String,
+                Option<String>,
+            ),
         >(
             r#"
-            SELECT chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl
             FROM scoped_contracts
             WHERE last_scanned_utc = 0
-            ORDER BY max_bounty_usd DESC
+            ORDER BY pay_to_submit ASC, max_bounty_usd DESC
             "#,
         )
         .fetch_all(&self.pool)
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (ch, addr, slug, proj, max_b, desc, url, impl_addr) in rows {
+        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr) in rows {
             if let Some(chain) = Chain::from_slug(&ch) {
                 out.push(ScopedContract {
                     chain,
@@ -340,6 +396,8 @@ impl Storage {
                     program_slug: slug,
                     project_name: proj,
                     max_bounty_usd: max_b,
+                    pay_to_submit: paid != 0,
+                    submission_fee_usd: fee_usd,
                     description: desc,
                     source_url: url,
                     proxy_impl: impl_addr,

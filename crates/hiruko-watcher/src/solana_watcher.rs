@@ -170,6 +170,8 @@ async fn check_and_emit_solana_upgrade(
                 project: target.project_name.clone(),
                 program_slug: target.program_slug.clone(),
                 max_bounty_usd: target.max_bounty_usd,
+                pay_to_submit: target.pay_to_submit,
+                submission_fee_usd: target.submission_fee_usd,
                 proxy_address: pid.to_string(),
                 event_kind: event_kind.to_string(),
                 old_impl: None,

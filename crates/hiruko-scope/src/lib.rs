@@ -41,6 +41,8 @@ struct RawProgram {
     kyc: Option<bool>,
     #[serde(default)]
     ecosystem: Option<Vec<String>>,
+    #[serde(default)]
+    features: Option<Vec<String>>,
     #[serde(rename = "updatedDate", default)]
     updated_date: Option<String>,
     #[serde(default)]
@@ -135,12 +137,20 @@ pub async fn sync_immunefi_scope(
             continue;
         }
 
+        let pay_to_submit = rp
+            .features
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|f| f.to_ascii_lowercase().contains("pay to submit"));
         let ecosystems = rp.ecosystem.unwrap_or_default().join(",");
         programs.push(BountyProgram {
             slug: rp.slug.clone(),
             project: rp.project.clone(),
             max_bounty_usd: max_bounty,
             kyc_required: rp.kyc.unwrap_or(false),
+            pay_to_submit,
+            submission_fee_usd: 0,
             ecosystems,
             updated_date: rp.updated_date.unwrap_or_default(),
         });
@@ -159,6 +169,8 @@ pub async fn sync_immunefi_scope(
                             program_slug: rp.slug.clone(),
                             project_name: rp.project.clone(),
                             max_bounty_usd: max_bounty,
+                            pay_to_submit,
+                            submission_fee_usd: 0,
                             description: a.description.unwrap_or_default(),
                             source_url: a.url,
                             proxy_impl: None,
@@ -179,6 +191,8 @@ pub async fn sync_immunefi_scope(
                             program_slug: rp.slug.clone(),
                             project_name: rp.project.clone(),
                             max_bounty_usd: max_bounty,
+                            pay_to_submit,
+                            submission_fee_usd: 0,
                             description: desc.to_string(),
                             source_url: format!("https://solscan.io/account/{pid}"),
                             proxy_impl: None,
@@ -242,10 +256,10 @@ pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usi
     let mut found = 0usize;
     for (chain, addrs) in by_chain {
         let rpc_url = chain.rpc_url();
-        for chunk in addrs.into_iter().take(max_per_chain).collect::<Vec<_>>().chunks(25) {
-            let mut batch: Vec<serde_json::Value> = Vec::with_capacity(chunk.len() * 4);
+        for chunk in addrs.into_iter().take(max_per_chain).collect::<Vec<_>>().chunks(20) {
+            let mut batch: Vec<serde_json::Value> = Vec::with_capacity(chunk.len() * 5);
             for (i, addr) in chunk.iter().enumerate() {
-                let base = i * 4;
+                let base = i * 5;
                 for (off, slot) in [
                     EIP1967_IMPL_SLOT,
                     EIP1967_BEACON_SLOT,
@@ -262,6 +276,13 @@ pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usi
                         "params": [addr, slot, "latest"]
                     }));
                 }
+                // 5th batched check: custom proxy `implementation()` (0x5c60da1b), e.g. MapleProxyFactory
+                batch.push(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": base + 4,
+                    "method": "eth_call",
+                    "params": [{ "to": addr, "data": "0x5c60da1b" }, "latest"]
+                }));
             }
 
             let Ok(resp) = http.post(&rpc_url).json(&batch).send().await else {
@@ -282,12 +303,18 @@ pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usi
             }
 
             for (i, proxy_addr) in chunk.iter().enumerate() {
-                let base = i * 4;
+                let base = i * 5;
                 let direct_impl = results
                     .get(&base)
                     .and_then(|w| parse_address_from_word(w))
                     .or_else(|| results.get(&(base + 2)).and_then(|w| parse_address_from_word(w)))
-                    .or_else(|| results.get(&(base + 3)).and_then(|w| parse_address_from_word(w)));
+                    .or_else(|| results.get(&(base + 3)).and_then(|w| parse_address_from_word(w)))
+                    .or_else(|| {
+                        results
+                            .get(&(base + 4))
+                            .and_then(|w| parse_strict_abi_address(w))
+                            .filter(|imp| imp != proxy_addr)
+                    });
 
                 if let Some(impl_addr) = direct_impl {
                     let _ = storage.update_proxy_impl(chain, proxy_addr, &impl_addr).await;
@@ -328,6 +355,14 @@ async fn fetch_beacon_impl(http: &Client, rpc_url: &str, beacon: &str) -> Option
     let resp = http.post(rpc_url).json(&req).send().await.ok()?;
     let val: serde_json::Value = resp.json().await.ok()?;
     parse_address_from_word(val["result"].as_str()?)
+}
+
+pub fn parse_strict_abi_address(word_hex: &str) -> Option<String> {
+    let clean = word_hex.trim().strip_prefix("0x").unwrap_or(word_hex.trim());
+    if clean.len() != 64 || !clean[..24].chars().all(|c| c == '0') {
+        return None;
+    }
+    parse_address_from_word(word_hex)
 }
 
 pub fn parse_address_from_word(word_hex: &str) -> Option<String> {

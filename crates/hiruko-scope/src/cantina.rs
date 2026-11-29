@@ -24,6 +24,8 @@ struct CantinaEntry {
     kind: Option<String>,
     #[serde(rename = "totalRewardPot", default)]
     total_reward_pot: serde_json::Value,
+    #[serde(rename = "submissionFee", default)]
+    submission_fee: serde_json::Value,
     #[serde(rename = "kycRequired", default)]
     kyc_required: Option<bool>,
     #[serde(rename = "createdAt", default)]
@@ -285,6 +287,8 @@ async fn fetch_and_merge_feed(
         if max_pot < min_bounty_usd {
             continue;
         }
+        let cantina_fee_usd = parse_pot(&entry.submission_fee).max(0);
+        let cantina_paid = cantina_fee_usd > 0;
 
         let company_handle = entry
             .company
@@ -314,35 +318,49 @@ async fn fetch_and_merge_feed(
             .then(|| key_to_idx.get(&canon_name).copied())
             .flatten();
 
-        let (prog_slug, prog_project, effective_bounty) = if let Some(idx) = existing_idx {
-            let p = &mut programs[idx];
-            if max_pot > p.max_bounty_usd {
-                p.max_bounty_usd = max_pot;
-            }
-            if !p.ecosystems.contains(source_prefix) {
-                if p.ecosystems.is_empty() {
-                    p.ecosystems = source_prefix.to_string();
-                } else {
-                    p.ecosystems = format!("{},{}", p.ecosystems, source_prefix);
+        let (prog_slug, prog_project, effective_bounty, eff_paid, eff_fee) =
+            if let Some(idx) = existing_idx {
+                let p = &mut programs[idx];
+                if max_pot > p.max_bounty_usd {
+                    p.max_bounty_usd = max_pot;
                 }
-            }
-            (p.slug.clone(), p.project.clone(), p.max_bounty_usd)
-        } else {
-            let slug = format!("{source_prefix}:{}", entry_id);
-            let idx = programs.len();
-            programs.push(BountyProgram {
-                slug: slug.clone(),
-                project: display_name.clone(),
-                max_bounty_usd: max_pot,
-                kyc_required: entry.kyc_required.unwrap_or(false),
-                ecosystems: source_prefix.to_string(),
-                updated_date: entry.created_at.unwrap_or_default(),
-            });
-            if !canon_name.is_empty() {
-                key_to_idx.insert(canon_name.clone(), idx);
-            }
-            (slug, display_name, max_pot)
-        };
+                if !cantina_paid && p.pay_to_submit {
+                    // Prefer FREE submission route if available across platforms
+                    p.pay_to_submit = false;
+                    p.submission_fee_usd = 0;
+                }
+                if !p.ecosystems.contains(source_prefix) {
+                    if p.ecosystems.is_empty() {
+                        p.ecosystems = source_prefix.to_string();
+                    } else {
+                        p.ecosystems = format!("{},{}", p.ecosystems, source_prefix);
+                    }
+                }
+                (
+                    p.slug.clone(),
+                    p.project.clone(),
+                    p.max_bounty_usd,
+                    p.pay_to_submit,
+                    p.submission_fee_usd,
+                )
+            } else {
+                let slug = format!("{source_prefix}:{}", entry_id);
+                let idx = programs.len();
+                programs.push(BountyProgram {
+                    slug: slug.clone(),
+                    project: display_name.clone(),
+                    max_bounty_usd: max_pot,
+                    kyc_required: entry.kyc_required.unwrap_or(false),
+                    pay_to_submit: cantina_paid,
+                    submission_fee_usd: cantina_fee_usd,
+                    ecosystems: source_prefix.to_string(),
+                    updated_date: entry.created_at.unwrap_or_default(),
+                });
+                if !canon_name.is_empty() {
+                    key_to_idx.insert(canon_name.clone(), idx);
+                }
+                (slug, display_name, max_pot, cantina_paid, cantina_fee_usd)
+            };
 
         // Collect in-scope text blobs (strictly skipping `hidden` and `outOfScope`)
         let mut blobs: Vec<(String, String)> = Vec::new();
@@ -409,6 +427,8 @@ async fn fetch_and_merge_feed(
                         program_slug: prog_slug.clone(),
                         project_name: prog_project.clone(),
                         max_bounty_usd: effective_bounty,
+                        pay_to_submit: eff_paid,
+                        submission_fee_usd: eff_fee,
                         description: truncate_desc(label),
                         source_url: src_url,
                         proxy_impl: None,
@@ -432,6 +452,8 @@ async fn fetch_and_merge_feed(
                             program_slug: prog_slug.clone(),
                             project_name: prog_project.clone(),
                             max_bounty_usd: effective_bounty,
+                            pay_to_submit: eff_paid,
+                            submission_fee_usd: eff_fee,
                             description: desc.to_string(),
                             source_url: chain.explorer_address_url(addr),
                             proxy_impl: None,

@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use hiruko_common::{bounty_program_url, Chain, RadarAlert};
+use hiruko_common::{bounty_program_url, format_fee_badge, Chain, RadarAlert};
 use hiruko_storage::Storage;
 use hiruko_tracer::{build_tracer_http, format_trace_dossier, trace_address};
 use reqwest::Client;
@@ -148,9 +148,12 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             slug,
             project,
             max_bounty_usd,
+            pay_to_submit,
+            submission_fee_usd,
             contracts_count,
         } => format!(
-            "[NEW BOUNTY] {} (max ${})\nScope contracts indexed: {}\n{}",
+            "[NEW BOUNTY] {} {} (max ${})\nScope contracts indexed: {}\n{}",
+            format_fee_badge(*pay_to_submit, *submission_fee_usd),
             project,
             fmt_usd(*max_bounty_usd),
             contracts_count,
@@ -160,10 +163,13 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             slug,
             project,
             max_bounty_usd,
+            pay_to_submit,
+            submission_fee_usd,
             contracts,
         } => {
             let mut s = format!(
-                "[SCOPE UPDATE] {} (max ${}) added {} contract(s):\n",
+                "[SCOPE UPDATE] {} {} (max ${}) added {} contract(s):\n",
+                format_fee_badge(*pay_to_submit, *submission_fee_usd),
                 project,
                 fmt_usd(*max_bounty_usd),
                 contracts.len()
@@ -179,6 +185,8 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             project,
             program_slug,
             max_bounty_usd,
+            pay_to_submit,
+            submission_fee_usd,
             proxy_address,
             event_kind,
             old_impl,
@@ -187,11 +195,28 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             block_or_slot,
             diff,
         } => {
+            let total_logic = diff.lines_added + diff.lines_removed;
+            let diff_tier = if total_logic == 0 {
+                "UNVERIFIED/BYTECODE"
+            } else if (15..=500).contains(&total_logic) {
+                "SWEET-SPOT"
+            } else if total_logic < 15 {
+                "TINY PATCH"
+            } else {
+                "MAJOR RELEASE"
+            };
+            let tvl_line = if diff.estimated_tvl_usd > 0 {
+                format!("Direct Proxy TVL: ~${}\n", fmt_usd(diff.estimated_tvl_usd))
+            } else {
+                String::new()
+            };
             let mut s = format!(
-                "[UPGRADE DETECTED] {} on {} (bounty up to ${})\nEvent: {} at block/slot {}\nTarget: {}\nOld impl: {}\nNew impl: {}\nTx: {}\nBounty: {}\n",
+                "[UPGRADE DETECTED] {} {} on {} (bounty up to ${})\n{}Event: {} at block/slot {}\nTarget: {}\nOld impl: {}\nNew impl: {}\nTx: {}\nBounty: {}\n",
+                format_fee_badge(*pay_to_submit, *submission_fee_usd),
                 project,
                 chain,
                 fmt_usd(*max_bounty_usd),
+                tvl_line,
                 event_kind,
                 block_or_slot,
                 chain.explorer_address_url(proxy_address),
@@ -201,7 +226,8 @@ pub fn format_alert(alert: &RadarAlert) -> String {
                 bounty_program_url(program_slug)
             );
             s.push_str(&format!(
-                "\nDiff summary:\n- Verified source: old={} new={} (name={})\n- Bytecode size: {}B -> {}B\n",
+                "\nDiff summary [{}]:\n- Verified source: old={} new={} (name={})\n- Bytecode size: {}B -> {}B\n",
+                diff_tier,
                 diff.verified_old,
                 diff.verified_new,
                 diff.contract_name.as_deref().unwrap_or("-"),
@@ -210,7 +236,7 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             ));
             if diff.files_changed > 0 || diff.lines_added > 0 || diff.lines_removed > 0 {
                 s.push_str(&format!(
-                    "- Source diff: {} file(s), +{} / -{} lines\n",
+                    "- Normalized logic diff: {} file(s), +{} / -{} lines\n",
                     diff.files_changed, diff.lines_added, diff.lines_removed
                 ));
             }

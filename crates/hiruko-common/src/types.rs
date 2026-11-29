@@ -122,12 +122,26 @@ pub fn bounty_program_url(slug: &str) -> String {
     }
 }
 
+pub fn format_fee_badge(pay_to_submit: bool, submission_fee_usd: i64) -> String {
+    if submission_fee_usd > 0 {
+        format!("[PAID ${submission_fee_usd}]")
+    } else if pay_to_submit {
+        "[PAID FEE]".to_string()
+    } else {
+        "[FREE $0]".to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BountyProgram {
     pub slug: String,
     pub project: String,
     pub max_bounty_usd: i64,
     pub kyc_required: bool,
+    #[serde(default)]
+    pub pay_to_submit: bool,
+    #[serde(default)]
+    pub submission_fee_usd: i64,
     pub ecosystems: String,
     pub updated_date: String,
 }
@@ -140,6 +154,10 @@ pub struct ScopedContract {
     pub program_slug: String,
     pub project_name: String,
     pub max_bounty_usd: i64,
+    #[serde(default)]
+    pub pay_to_submit: bool,
+    #[serde(default)]
+    pub submission_fee_usd: i64,
     pub description: String,
     pub source_url: String,
     pub proxy_impl: Option<String>,
@@ -149,6 +167,10 @@ pub struct ScopedContract {
 pub struct DiffReport {
     pub verified_old: bool,
     pub verified_new: bool,
+    #[serde(default)]
+    pub is_immutable_only_redeploy: bool,
+    #[serde(default)]
+    pub estimated_tvl_usd: i64,
     pub contract_name: Option<String>,
     pub files_changed: usize,
     pub lines_added: usize,
@@ -297,12 +319,20 @@ pub enum RadarAlert {
         slug: String,
         project: String,
         max_bounty_usd: i64,
+        #[serde(default)]
+        pay_to_submit: bool,
+        #[serde(default)]
+        submission_fee_usd: i64,
         contracts_count: usize,
     },
     NewScopedContracts {
         slug: String,
         project: String,
         max_bounty_usd: i64,
+        #[serde(default)]
+        pay_to_submit: bool,
+        #[serde(default)]
+        submission_fee_usd: i64,
         contracts: Vec<(Chain, String)>,
     },
     ContractUpgraded {
@@ -310,6 +340,10 @@ pub enum RadarAlert {
         project: String,
         program_slug: String,
         max_bounty_usd: i64,
+        #[serde(default)]
+        pay_to_submit: bool,
+        #[serde(default)]
+        submission_fee_usd: i64,
         proxy_address: String,
         event_kind: String,
         old_impl: Option<String>,

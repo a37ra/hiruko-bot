@@ -2,7 +2,7 @@
 //! Subscribes globally by EIP-1967 upgrade topic0 hashes (~1-5 events/min chain-wide)
 //! and filters emitting addresses in O(1) RAM against the Immunefi in-scope map.
 
-use crate::source_diff::compute_evm_upgrade_diff;
+use crate::source_diff::{compute_evm_upgrade_diff, estimate_evm_tvl_usd};
 use hiruko_common::{ws::run_resilient_ws_loop, Chain, RadarAlert, ScopedContract};
 use hiruko_scanner::scan_and_persist_one;
 use hiruko_scope::parse_address_from_word;
@@ -134,11 +134,12 @@ async fn handle_evm_ws_frame(
         "IN-SCOPE EVM CONTRACT UPGRADE DETECTED"
     );
 
-    let diff = if event_kind == "Upgraded" {
+    let mut diff = if event_kind == "Upgraded" {
         compute_evm_upgrade_diff(http, chain, old_impl.as_deref(), &new_addr).await
     } else {
         Default::default()
     };
+    diff.estimated_tvl_usd = estimate_evm_tvl_usd(http, chain, &addr).await;
 
     let diff_json = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".to_string());
     let is_new = storage
@@ -169,12 +170,24 @@ async fn handle_evm_ws_frame(
     }
 
     if is_new {
+        if event_kind == "Upgraded" && diff.is_immutable_only_redeploy {
+            info!(
+                chain = %chain,
+                project = %target.project_name,
+                proxy = %addr,
+                "Suppressed Telegram alert for 0-line immutable-only proxy redeploy"
+            );
+            return;
+        }
+
         let _ = alert_tx
             .send(RadarAlert::ContractUpgraded {
                 chain,
                 project: target.project_name,
                 program_slug: target.program_slug,
                 max_bounty_usd: target.max_bounty_usd,
+                pay_to_submit: target.pay_to_submit,
+                submission_fee_usd: target.submission_fee_usd,
                 proxy_address: addr,
                 event_kind: event_kind.to_string(),
                 old_impl,

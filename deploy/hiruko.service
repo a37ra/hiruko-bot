@@ -1,0 +1,17 @@
+[Unit]
+Description=Hiruko DeFi Bug-Bounty Radar, Invariant Scanner & Forensic Tracer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/home/azureuser/hiruko-bot
+EnvironmentFile=/home/azureuser/hiruko-bot/.env
+ExecStart=/home/azureuser/hiruko-bot/target/release/hiruko run
+Restart=always
+RestartSec=10
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
