@@ -4,6 +4,7 @@ members = [
     "crates/hiruko-storage",
     "crates/hiruko-telegram",
     "crates/hiruko-scope",
+    "crates/hiruko-scanner",
     "crates/hiruko-watcher",
 ]
 resolver = "2"
@@ -29,3 +30,5 @@ sqlx = { version = "0.6", default-features = false, features = ["sqlite", "runti
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 futures-util = "0.3"
 hex = "0.4"
+base64 = "0.22"
+bs58 = "0.5"

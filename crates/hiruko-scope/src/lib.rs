@@ -13,6 +13,15 @@ pub const IMMUNEFI_API_URL: &str = "https://immunefi.com/public-api/bounties.jso
 /// EIP-1967 logic implementation storage slot: `bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)`
 pub const EIP1967_IMPL_SLOT: &str =
     "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+/// EIP-1967 beacon storage slot: `bytes32(uint256(keccak256('eip1967.proxy.beacon')) - 1)`
+pub const EIP1967_BEACON_SLOT: &str =
+    "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+/// Legacy ZeppelinOS implementation slot: `keccak256('org.zeppelinos.proxy.implementation')`
+pub const OZ_LEGACY_IMPL_SLOT: &str =
+    "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+/// EIP-1822 UUPS proxiable slot: `keccak256('PROXIABLE')`
+pub const EIP1822_PROXIABLE_SLOT: &str =
+    "0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
 
 #[derive(Debug, Deserialize)]
 struct RawProgram {
@@ -202,7 +211,7 @@ pub async fn sync_immunefi_scope(
     })
 }
 
-/// Reads EIP-1967 implementation slots in JSON-RPC batches for scoped EVM contracts missing `proxy_impl`.
+/// Reads EIP-1967, Beacon, ZeppelinOS, and EIP-1822 proxy slots in JSON-RPC batches.
 pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usize> {
     let all = storage.load_scoped_contracts().await?;
     let mut by_chain: HashMap<Chain, Vec<String>> = HashMap::new();
@@ -215,24 +224,32 @@ pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usi
     let max_per_chain: usize = std::env::var("HIRUKO_PROXY_HYDRATE_LIMIT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(250);
+        .unwrap_or(1000);
 
     let mut found = 0usize;
     for (chain, addrs) in by_chain {
         let rpc_url = chain.rpc_url();
-        for chunk in addrs.into_iter().take(max_per_chain).collect::<Vec<_>>().chunks(40) {
-            let batch: Vec<serde_json::Value> = chunk
+        for chunk in addrs.into_iter().take(max_per_chain).collect::<Vec<_>>().chunks(25) {
+            let mut batch: Vec<serde_json::Value> = Vec::with_capacity(chunk.len() * 4);
+            for (i, addr) in chunk.iter().enumerate() {
+                let base = i * 4;
+                for (off, slot) in [
+                    EIP1967_IMPL_SLOT,
+                    EIP1967_BEACON_SLOT,
+                    OZ_LEGACY_IMPL_SLOT,
+                    EIP1822_PROXIABLE_SLOT,
+                ]
                 .iter()
                 .enumerate()
-                .map(|(i, addr)| {
-                    serde_json::json!({
+                {
+                    batch.push(serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": i,
+                        "id": base + off,
                         "method": "eth_getStorageAt",
-                        "params": [addr, EIP1967_IMPL_SLOT, "latest"]
-                    })
-                })
-                .collect();
+                        "params": [addr, slot, "latest"]
+                    }));
+                }
+            }
 
             let Ok(resp) = http.post(&rpc_url).json(&batch).send().await else {
                 break;
@@ -240,22 +257,64 @@ pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usi
             let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
                 break;
             };
+
+            let mut results: HashMap<usize, String> = HashMap::with_capacity(items.len());
             for item in items {
-                let Some(idx) = item["id"].as_u64().map(|v| v as usize) else { continue };
-                let Some(proxy_addr) = chunk.get(idx) else { continue };
-                let Some(hex_val) = item["result"].as_str() else { continue };
-                if let Some(impl_addr) = parse_address_from_word(hex_val) {
+                if let (Some(id), Some(val)) = (
+                    item["id"].as_u64().map(|v| v as usize),
+                    item["result"].as_str(),
+                ) {
+                    results.insert(id, val.to_string());
+                }
+            }
+
+            for (i, proxy_addr) in chunk.iter().enumerate() {
+                let base = i * 4;
+                let direct_impl = results
+                    .get(&base)
+                    .and_then(|w| parse_address_from_word(w))
+                    .or_else(|| results.get(&(base + 2)).and_then(|w| parse_address_from_word(w)))
+                    .or_else(|| results.get(&(base + 3)).and_then(|w| parse_address_from_word(w)));
+
+                if let Some(impl_addr) = direct_impl {
                     let _ = storage.update_proxy_impl(chain, proxy_addr, &impl_addr).await;
                     found += 1;
-                } else {
-                    // Mark non-proxy with empty string so we do not re-query every sync
-                    let _ = storage.update_proxy_impl(chain, proxy_addr, "").await;
+                    continue;
                 }
+
+                // If EIP-1967 Beacon slot is populated, query beacon.implementation() (0x5c60da1b)
+                if let Some(beacon_addr) = results
+                    .get(&(base + 1))
+                    .and_then(|w| parse_address_from_word(w))
+                {
+                    if let Some(beacon_impl) = fetch_beacon_impl(http, &rpc_url, &beacon_addr).await
+                    {
+                        let _ = storage
+                            .update_proxy_impl(chain, proxy_addr, &beacon_impl)
+                            .await;
+                        found += 1;
+                        continue;
+                    }
+                }
+
+                let _ = storage.update_proxy_impl(chain, proxy_addr, "").await;
             }
         }
     }
-    info!(found, "EIP-1967 proxy baseline check completed");
+    info!(found, "Multi-slot EVM proxy hydration completed");
     Ok(found)
+}
+
+async fn fetch_beacon_impl(http: &Client, rpc_url: &str, beacon: &str) -> Option<String> {
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [{ "to": beacon, "data": "0x5c60da1b" }, "latest"]
+    });
+    let resp = http.post(rpc_url).json(&req).send().await.ok()?;
+    let val: serde_json::Value = resp.json().await.ok()?;
+    parse_address_from_word(val["result"].as_str()?)
 }
 
 pub fn parse_address_from_word(word_hex: &str) -> Option<String> {

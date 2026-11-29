@@ -1,5 +1,7 @@
 use anyhow::Result;
-use hiruko_common::{BountyProgram, Chain, RadarAlert, ScopedContract};
+use hiruko_common::{
+    BountyProgram, Chain, FindingSeverity, InvariantFinding, RadarAlert, ScopedContract,
+};
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -15,6 +17,8 @@ pub struct ScopeStats {
     pub total_contracts: i64,
     pub known_proxies: i64,
     pub recorded_upgrades: i64,
+    pub total_findings: i64,
+    pub high_crit_findings: i64,
     pub by_chain: Vec<(String, i64)>,
 }
 
@@ -84,6 +88,30 @@ impl Storage {
                 block_or_slot INTEGER NOT NULL,
                 diff_json TEXT NOT NULL,
                 detected_at_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS invariant_findings (
+                id TEXT PRIMARY KEY NOT NULL,
+                chain TEXT NOT NULL,
+                program_slug TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                max_bounty_usd INTEGER NOT NULL,
+                scoped_address TEXT NOT NULL,
+                target_address TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                severity_rank INTEGER NOT NULL,
+                check_code TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                first_seen_utc INTEGER NOT NULL,
+                last_seen_utc INTEGER NOT NULL
             );
             "#,
         )
@@ -313,6 +341,14 @@ impl Storage {
         let recorded_upgrades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upgrade_events")
             .fetch_one(&self.pool)
             .await?;
+        let total_findings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM invariant_findings")
+            .fetch_one(&self.pool)
+            .await?;
+        let high_crit_findings: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM invariant_findings WHERE severity_rank >= 3",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         let by_chain = sqlx::query_as::<_, (String, i64)>(
             "SELECT chain, COUNT(*) FROM scoped_contracts GROUP BY chain ORDER BY COUNT(*) DESC",
         )
@@ -323,8 +359,124 @@ impl Storage {
             total_contracts,
             known_proxies,
             recorded_upgrades,
+            total_findings,
+            high_crit_findings,
             by_chain,
         })
+    }
+
+    /// Inserts or refreshes an invariant finding. Returns `true` if newly discovered or escalated in severity.
+    pub async fn upsert_finding(&self, f: &InvariantFinding) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        let prev_rank: Option<i64> = sqlx::query_scalar(
+            "SELECT severity_rank FROM invariant_findings WHERE id = ?1",
+        )
+        .bind(&f.id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let new_rank = f.severity.rank();
+        sqlx::query(
+            r#"
+            INSERT INTO invariant_findings (
+                id, chain, program_slug, project_name, max_bounty_usd,
+                scoped_address, target_address, severity, severity_rank,
+                check_code, title, summary, evidence_json, first_seen_utc, last_seen_utc
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                max_bounty_usd = excluded.max_bounty_usd,
+                severity = excluded.severity,
+                severity_rank = excluded.severity_rank,
+                title = excluded.title,
+                summary = excluded.summary,
+                evidence_json = excluded.evidence_json,
+                last_seen_utc = excluded.last_seen_utc
+            "#,
+        )
+        .bind(&f.id)
+        .bind(f.chain.as_str())
+        .bind(&f.program_slug)
+        .bind(&f.project_name)
+        .bind(f.max_bounty_usd)
+        .bind(&f.scoped_address)
+        .bind(&f.target_address)
+        .bind(f.severity.as_str())
+        .bind(new_rank)
+        .bind(&f.check_code)
+        .bind(&f.title)
+        .bind(&f.summary)
+        .bind(&f.evidence_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(match prev_rank {
+            None => true,
+            Some(old) => new_rank > old,
+        })
+    }
+
+    pub async fn top_findings(&self, min_rank: i64, limit: i64) -> Result<Vec<InvariantFinding>> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+            ),
+        >(
+            r#"
+            SELECT id, chain, program_slug, project_name, max_bounty_usd,
+                   scoped_address, target_address, severity, check_code,
+                   title, summary, evidence_json
+            FROM invariant_findings
+            WHERE severity_rank >= ?1
+            ORDER BY severity_rank DESC, max_bounty_usd DESC, last_seen_utc DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(min_rank)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, ch, slug, proj, max_b, scoped, target, sev, code, title, summary, ev) in rows {
+            if let Some(chain) = Chain::from_slug(&ch) {
+                out.push(InvariantFinding {
+                    id,
+                    chain,
+                    program_slug: slug,
+                    project_name: proj,
+                    max_bounty_usd: max_b,
+                    scoped_address: scoped,
+                    target_address: target,
+                    severity: FindingSeverity::from_str_lossy(&sev),
+                    check_code: code,
+                    title,
+                    summary,
+                    evidence_json: ev,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn reset_unchecked_proxies(&self) -> Result<()> {
+        sqlx::query("UPDATE scoped_contracts SET proxy_impl = NULL WHERE proxy_impl = ''")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn top_programs(&self, limit: i64) -> Result<Vec<(String, String, i64, i64)>> {

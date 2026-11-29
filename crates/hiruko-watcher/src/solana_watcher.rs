@@ -4,6 +4,7 @@
 
 use crate::evm_watcher::ScopeMap;
 use hiruko_common::{ws::run_resilient_ws_loop, Chain, DiffReport, RadarAlert};
+use hiruko_scanner::scan_and_persist_one;
 use hiruko_storage::Storage;
 use reqwest::Client;
 use tokio::sync::mpsc;
@@ -83,7 +84,7 @@ async fn handle_solana_frame(
 
     // Fast path: Solana runtime explicitly logs `Upgraded program <PROGRAM_ID>` on BPF upgrades!
     if let Some(pid) = upgraded_prog {
-        check_and_emit_solana_upgrade(&pid, "BpfProgramUpgraded", sig, slot, scope, storage, alert_tx).await;
+        check_and_emit_solana_upgrade(&pid, "BpfProgramUpgraded", sig, slot, scope, storage, http, alert_tx).await;
         return;
     }
 
@@ -112,11 +113,12 @@ async fn handle_solana_frame(
     for k in keys {
         let pk_opt = k.as_str().or_else(|| k["pubkey"].as_str());
         if let Some(pk) = pk_opt {
-            check_and_emit_solana_upgrade(pk, "BpfUpgradeOrAuthorityTx", sig, slot, scope, storage, alert_tx).await;
+            check_and_emit_solana_upgrade(pk, "BpfUpgradeOrAuthorityTx", sig, slot, scope, storage, http, alert_tx).await;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_and_emit_solana_upgrade(
     pid: &str,
     event_kind: &str,
@@ -124,6 +126,7 @@ async fn check_and_emit_solana_upgrade(
     slot: u64,
     scope: &ScopeMap,
     storage: &Storage,
+    http: &Client,
     alert_tx: &mpsc::Sender<RadarAlert>,
 ) {
     let target_opt = {
@@ -164,8 +167,8 @@ async fn check_and_emit_solana_upgrade(
         let _ = alert_tx
             .send(RadarAlert::ContractUpgraded {
                 chain: Chain::Solana,
-                project: target.project_name,
-                program_slug: target.program_slug,
+                project: target.project_name.clone(),
+                program_slug: target.program_slug.clone(),
                 max_bounty_usd: target.max_bounty_usd,
                 proxy_address: pid.to_string(),
                 event_kind: event_kind.to_string(),
@@ -176,5 +179,11 @@ async fn check_and_emit_solana_upgrade(
                 diff,
             })
             .await;
+
+        if let Ok((_, inv_alerts)) = scan_and_persist_one(http, storage, &target).await {
+            for ia in inv_alerts {
+                let _ = alert_tx.send(ia).await;
+            }
+        }
     }
 }

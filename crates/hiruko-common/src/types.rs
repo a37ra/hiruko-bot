@@ -50,15 +50,25 @@ impl Chain {
     pub fn rpc_url(&self) -> String {
         let (env_key, default_url) = match self {
             Chain::Ethereum => ("ETH_RPC_URL", "https://ethereum-rpc.publicnode.com"),
-            Chain::Arbitrum => ("ARB_RPC_URL", "https://arbitrum-one-rpc.publicnode.com"),
-            Chain::Base => ("BASE_RPC_URL", "https://base-rpc.publicnode.com"),
-            Chain::Optimism => ("OPT_RPC_URL", "https://optimism-rpc.publicnode.com"),
+            Chain::Arbitrum => ("ARB_RPC_URL", "https://arb1.arbitrum.io/rpc"),
+            Chain::Base => ("BASE_RPC_URL", "https://mainnet.base.org"),
+            Chain::Optimism => ("OPT_RPC_URL", "https://mainnet.optimism.io"),
             Chain::Solana => ("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"),
         };
         std::env::var(env_key)
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| default_url.to_string())
+    }
+
+    pub fn fallback_rpc_url(&self) -> Option<&'static str> {
+        match self {
+            Chain::Ethereum => Some("https://eth.drpc.org"),
+            Chain::Arbitrum => Some("https://arbitrum-one-rpc.publicnode.com"),
+            Chain::Base => Some("https://base-rpc.publicnode.com"),
+            Chain::Optimism => Some("https://optimism-rpc.publicnode.com"),
+            Chain::Solana => Some("https://api.mainnet-beta.solana.com"),
+        }
     }
 
     pub fn ws_url(&self) -> String {
@@ -141,6 +151,66 @@ pub struct DiffReport {
     pub preview_lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FindingSeverity {
+    Info,
+    Medium,
+    High,
+    Critical,
+}
+
+impl FindingSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FindingSeverity::Critical => "CRITICAL",
+            FindingSeverity::High => "HIGH",
+            FindingSeverity::Medium => "MEDIUM",
+            FindingSeverity::Info => "INFO",
+        }
+    }
+
+    pub fn rank(&self) -> i64 {
+        match self {
+            FindingSeverity::Critical => 4,
+            FindingSeverity::High => 3,
+            FindingSeverity::Medium => 2,
+            FindingSeverity::Info => 1,
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CRITICAL" => FindingSeverity::Critical,
+            "HIGH" => FindingSeverity::High,
+            "MEDIUM" => FindingSeverity::Medium,
+            _ => FindingSeverity::Info,
+        }
+    }
+}
+
+impl fmt::Display for FindingSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvariantFinding {
+    pub id: String,
+    pub chain: Chain,
+    pub program_slug: String,
+    pub project_name: String,
+    pub max_bounty_usd: i64,
+    pub scoped_address: String,
+    pub target_address: String,
+    pub severity: FindingSeverity,
+    pub check_code: String,
+    pub title: String,
+    pub summary: String,
+    pub evidence_json: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RadarAlert {
     NewBountyProgram {
@@ -168,4 +238,5 @@ pub enum RadarAlert {
         block_or_slot: u64,
         diff: DiffReport,
     },
+    InvariantTriggered(InvariantFinding),
 }

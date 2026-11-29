@@ -4,6 +4,7 @@
 
 use crate::source_diff::compute_evm_upgrade_diff;
 use hiruko_common::{ws::run_resilient_ws_loop, Chain, RadarAlert, ScopedContract};
+use hiruko_scanner::scan_and_persist_one;
 use hiruko_scope::parse_address_from_word;
 use hiruko_storage::Storage;
 use reqwest::Client;
@@ -157,8 +158,10 @@ async fn handle_evm_ws_frame(
         .await
         .unwrap_or(false);
 
+    let mut updated_target = target.clone();
     if event_kind == "Upgraded" {
         let _ = storage.update_proxy_impl(chain, &addr, &new_addr).await;
+        updated_target.proxy_impl = Some(new_addr.clone());
         let mut guard = scope.write().await;
         if let Some(entry) = guard.get_mut(&(chain, addr.clone())) {
             entry.proxy_impl = Some(new_addr.clone());
@@ -181,6 +184,13 @@ async fn handle_evm_ws_frame(
                 diff,
             })
             .await;
+
+        // Immediately run Phase 2 invariant & bytecode scan against the freshly upgraded contract
+        if let Ok((_, inv_alerts)) = scan_and_persist_one(http, storage, &updated_target).await {
+            for ia in inv_alerts {
+                let _ = alert_tx.send(ia).await;
+            }
+        }
     }
 }
 

@@ -235,6 +235,19 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             }
             s
         }
+        RadarAlert::InvariantTriggered(f) => format!(
+            "[INVARIANT {}] {} on {} (bounty up to ${})\nCheck: {}\nTitle: {}\n{}\nScoped: {}\nTarget: {}\nImmunefi: https://immunefi.com/bug-bounty/{}/",
+            f.severity,
+            f.project_name,
+            f.chain,
+            fmt_usd(f.max_bounty_usd),
+            f.check_code,
+            f.title,
+            f.summary,
+            f.chain.explorer_address_url(&f.scoped_address),
+            f.chain.explorer_address_url(&f.target_address),
+            f.program_slug
+        ),
     }
 }
 
@@ -267,7 +280,7 @@ pub fn spawn_command_loop(client: TelegramClient, storage: Storage) {
 async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
     match cmd {
         "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar\n\nCommands:\n/status - Watched scope & upgrade counters\n/top - Top bounty programs in scope\n/recent - Latest detected contract upgrades\n/help - Show this message"
+            "Hiruko - DeFi Bug-Bounty Radar\n\nCommands:\n/status - Watched scope, upgrades & finding counters\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/top - Top bounty programs in scope\n/recent - Latest detected contract upgrades\n/help - Show this message"
                 .to_string(),
         ),
         "/status" | "/scope" => {
@@ -281,9 +294,40 @@ async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!(
-                "Hiruko Radar Status:\n- Active Immunefi programs: {}\n- Watched contracts: {} ({})\n- Identified EVM proxies: {}\n- Upgrades captured: {}",
-                st.total_programs, st.total_contracts, chains, st.known_proxies, st.recorded_upgrades
+                "Hiruko Radar Status:\n- Active Immunefi programs: {}\n- Watched contracts: {} ({})\n- Identified proxies/programs: {}\n- Upgrades captured: {}\n- Invariant findings: {} total ({} HIGH/CRITICAL)",
+                st.total_programs,
+                st.total_contracts,
+                chains,
+                st.known_proxies,
+                st.recorded_upgrades,
+                st.total_findings,
+                st.high_crit_findings
             ))
+        }
+        "/findings" | "/high" => {
+            let min_rank = if cmd == "/high" { 3 } else { 2 };
+            let Ok(rows) = storage.top_findings(min_rank, 10).await else {
+                return Some("Failed to query findings.".to_string());
+            };
+            if rows.is_empty() {
+                return Some("No matching invariant findings recorded yet.".to_string());
+            }
+            let mut out = format!(
+                "Top Invariant Findings (min severity={}):\n",
+                if min_rank == 3 { "HIGH" } else { "MEDIUM" }
+            );
+            for f in rows {
+                out.push_str(&format!(
+                    "- [{}] {} ({}, ${}): {}\n  {}\n",
+                    f.severity,
+                    f.project_name,
+                    f.chain,
+                    fmt_usd(f.max_bounty_usd),
+                    f.title,
+                    f.chain.explorer_address_url(&f.target_address)
+                ));
+            }
+            Some(out)
         }
         "/top" => {
             let Ok(rows) = storage.top_programs(10).await else {

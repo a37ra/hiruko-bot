@@ -13,6 +13,7 @@ hiruko-common = { path = "../hiruko-common" }
 hiruko-storage = { path = "../hiruko-storage" }
 hiruko-telegram = { path = "../hiruko-telegram" }
 hiruko-scope = { path = "../hiruko-scope" }
+hiruko-scanner = { path = "../hiruko-scanner" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
