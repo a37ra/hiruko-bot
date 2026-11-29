@@ -188,6 +188,10 @@ fn parse_scan_args(args: &[String]) -> Result<ScanOptions> {
                 opts.concurrency = val.parse()?;
                 i += 2;
             }
+            "--unscanned" => {
+                opts.only_unscanned = true;
+                i += 1;
+            }
             other => return Err(anyhow!("Unknown scan flag: {other}")),
         }
     }

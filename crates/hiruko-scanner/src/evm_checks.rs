@@ -1,8 +1,7 @@
 //! Deep read-only EVM state, proxy, vault, AMM, oracle, and access-control checks.
 
 use crate::bytecode::{
-    analyze_bytecode, BytecodeProfile, SEL_LATEST_ANSWER, SEL_LATEST_ROUND_DATA,
-    SEL_PROXIABLE_UUID, SEL_SKIM,
+    analyze_bytecode, BytecodeProfile, SEL_LATEST_ANSWER, SEL_LATEST_ROUND_DATA, SEL_SKIM,
 };
 use crate::rpc::{
     decode_abi_address, decode_abi_address_allow_zero, decode_abi_bool, decode_abi_string,
@@ -147,7 +146,9 @@ pub async fn scan_evm_contract(http: &Client, c: &ScopedContract) -> Result<Vec<
         .map(|b| b.len() >= 32)
         .unwrap_or(false);
 
-    // Check 2: OpenZeppelin AccessControl `DEFAULT_ADMIN_ROLE` granted to `address(0)`
+    // Check 2: OpenZeppelin AccessControl `DEFAULT_ADMIN_ROLE` set to `address(0)`
+    // In EVM nobody controls `msg.sender == address(0)`, so `_setupRole(DEFAULT_ADMIN_ROLE, address(0))`
+    // acts as an adminless/renounced configuration (or pre-OZ-4.6 implementation lock) rather than takeover.
     if !permissive_fallback {
         if let (Some(true), Some(false)) = (
             r1[4].as_deref().and_then(decode_abi_bool),
@@ -156,11 +157,11 @@ pub async fn scan_evm_contract(http: &Client, c: &ScopedContract) -> Result<Vec<
             findings.push(make_finding(
                 c,
                 addr,
-                FindingSeverity::Critical,
+                FindingSeverity::Info,
                 "DEFAULT_ADMIN_ZERO_ADDRESS",
-                "AccessControl DEFAULT_ADMIN_ROLE granted to address(0)".to_string(),
+                "AccessControl DEFAULT_ADMIN_ROLE set to address(0) (renounced/locked)".to_string(),
                 format!(
-                    "Contract {} returns hasRole(0x00..00, address(0)) == true while canary check returns false, indicating an uninitialized admin address in AccessControl.",
+                    "Contract {} returns hasRole(0x00..00, address(0)) == true while canary check returns false (admin renounced or locked to zero address).",
                     addr
                 ),
                 json!({
@@ -407,9 +408,8 @@ async fn check_proxy_and_implementation(
             to: ia.to_string(),
             data: "0x8da5cb5b".to_string(), // owner()
         }); // 3
-        calls.push(RpcCall::EthCall {
-            to: ia.to_string(),
-            data: "0x52d1902d".to_string(), // proxiableUUID()
+        calls.push(RpcCall::GetBalance {
+            addr: ia.to_string(),
         }); // 4
     }
     let admin_call_idx = if let Some(adm) = admin_addr_opt {
@@ -477,71 +477,82 @@ async fn check_proxy_and_implementation(
     let slot0_zero = res[1].as_deref().map(is_zero_word).unwrap_or(false);
     let oz5_zero = res[2].as_deref().map(is_zero_word).unwrap_or(false);
     let owner_opt = res[3].as_deref().and_then(decode_abi_address_allow_zero);
+    let impl_eth_wei = res[4].as_deref().and_then(decode_u128_saturating).unwrap_or(0);
     let owner_unclaimed = match owner_opt.as_deref() {
         None => true,
         Some("0x0000000000000000000000000000000000000000") => true,
         Some(_) => false,
     };
-    let uups_uuid_ok = res[4]
-        .as_deref()
-        .and_then(decode_hex_bytes)
-        .map(|b| b.len() == 32 && b.iter().any(|&x| x != 0))
-        .unwrap_or(false)
-        || prof.selectors.contains(&SEL_PROXIABLE_UUID);
     let init_names = prof.matched_initializers();
 
-    if slot0_zero && oz5_zero && owner_unclaimed && (!init_names.is_empty() || uups_uuid_ok) {
-        let destructive = prof.has_selfdestruct || prof.has_delegatecall || prof.has_callcode || uups_uuid_ok;
-        if destructive {
-            let sev = if prof.has_selfdestruct || (uups_uuid_ok && !init_names.is_empty()) {
-                FindingSeverity::Critical
-            } else {
-                FindingSeverity::High
-            };
-            findings.push(make_finding(
-                c,
-                ia,
-                sev,
-                "UNINITIALIZED_IMPLEMENTATION",
-                format!(
-                    "Potentially uninitialized implementation {} (UUPS/DELEGATECALL/SELFDESTRUCT)",
-                    short_addr(ia)
-                ),
-                format!(
-                    "Implementation {} (used by {}) has zeroed OZ v4 & v5 Initializable slots, unclaimed owner, initializers {:?}, and destructive capability (uups={}, delegatecall={}, selfdestruct={}). Verify on a local fork whether initialize() is still callable.",
-                    ia, c.address, init_names, uups_uuid_ok, prof.has_delegatecall, prof.has_selfdestruct
-                ),
-                json!({
-                    "proxy": c.address,
-                    "implementation": ia,
-                    "is_eip1167_clone": is_eip1167_clone,
-                    "slot0_zero": slot0_zero,
-                    "oz_v5_slot_zero": oz5_zero,
-                    "owner": owner_opt,
-                    "uups_proxiable": uups_uuid_ok,
-                    "has_delegatecall": prof.has_delegatecall,
-                    "has_selfdestruct": prof.has_selfdestruct,
-                    "initializers": init_names,
-                }),
-            ));
-        } else if !is_eip1167_clone && !init_names.is_empty() {
-            findings.push(make_finding(
-                c,
-                ia,
-                FindingSeverity::Medium,
-                "UNLOCKED_IMPLEMENTATION_INITIALIZER",
-                format!("Implementation {} missing _disableInitializers()", short_addr(ia)),
-                format!(
-                    "Proxy implementation {} (for {}) exposes {:?} with zeroed Initializable slots (no destructive opcodes detected in implementation bytecode, verify storage impact).",
-                    ia, c.address, init_names
-                ),
-                json!({
-                    "proxy": c.address,
-                    "implementation": ia,
-                    "initializers": init_names,
-                }),
-            ));
+    // Post-Dencun (EIP-6780): standalone implementation SELFDESTRUCT cannot delete bytecode.
+    // Uninitialized implementation is HIGH/CRITICAL ONLY if the implementation address itself holds
+    // real value (>= $500 in ETH or major ERC-20s) that an attacker taking ownership could sweep;
+    // otherwise record as INFO hardening note rather than polluting HIGH/MEDIUM triage.
+    if !is_eip1167_clone && slot0_zero && oz5_zero && owner_unclaimed && !init_names.is_empty() {
+        let mut impl_usd: u128 = (impl_eth_wei / 1_000_000_000_000_000) * 2500 / 1000;
+        let tokens = chain_major_tokens(c.chain);
+        let tok_calls: Vec<RpcCall> = tokens
+            .iter()
+            .map(|&(_, t_addr, _)| RpcCall::EthCall {
+                to: t_addr.to_string(),
+                data: encode_call_addr("0x70a08231", ia),
+            })
+            .collect();
+        if let Ok(bals) = execute_batch(http, rpc_url, &tok_calls).await {
+            for (i, &(sym, _, dec)) in tokens.iter().enumerate() {
+                let bal = bals
+                    .get(i)
+                    .and_then(|o| o.as_deref())
+                    .and_then(decode_u128_saturating)
+                    .unwrap_or(0);
+                if bal > 0 {
+                    let unit = 10u128.pow(dec);
+                    let usd = if sym == "WETH" {
+                        (bal / 1_000_000_000_000_000) * 2500 / 1000
+                    } else {
+                        bal / unit
+                    };
+                    impl_usd = impl_usd.saturating_add(usd);
+                }
+            }
         }
+
+        let sev = if impl_usd >= 500 {
+            FindingSeverity::High
+        } else {
+            FindingSeverity::Info
+        };
+        let code = if impl_usd >= 500 {
+            "FUNDED_UNINITIALIZED_IMPLEMENTATION"
+        } else {
+            "UNLOCKED_IMPLEMENTATION_INITIALIZER"
+        };
+        findings.push(make_finding(
+            c,
+            ia,
+            sev,
+            code,
+            format!(
+                "Implementation {} missing _disableInitializers() (held ~${})",
+                short_addr(ia),
+                impl_usd
+            ),
+            format!(
+                "Implementation {} (used by {}) exposes {:?} with zeroed OZ v4/v5 Initializable slots, unclaimed owner, held value ~${} (dynamic_delegatecall={}, lib_delegatecall={}, selfdestruct={}).",
+                ia, c.address, init_names, impl_usd, prof.has_dynamic_delegatecall, prof.has_library_delegatecall, prof.has_selfdestruct
+            ),
+            json!({
+                "proxy": c.address,
+                "implementation": ia,
+                "impl_held_usd": impl_usd,
+                "owner": owner_opt,
+                "has_dynamic_delegatecall": prof.has_dynamic_delegatecall,
+                "has_library_delegatecall": prof.has_library_delegatecall,
+                "has_selfdestruct": prof.has_selfdestruct,
+                "initializers": init_names,
+            }),
+        ));
     }
 
     Some((ia.to_string(), prof))
@@ -601,6 +612,10 @@ async fn check_erc4626_vault(
             to: c.address.clone(),
             data: encode_call_u128("0x07a2d13a", total_supply.min(u128::MAX / 2)), // convertToAssets(totalSupply)
         },
+        RpcCall::EthCall {
+            to: c.address.clone(),
+            data: encode_call_u128("0xef8b30f7", 1), // previewDeposit(1 wei)
+        },
     ];
     let Ok(r2b) = execute_batch(http, rpc_url, &batch2).await else {
         return;
@@ -609,11 +624,12 @@ async fn check_erc4626_vault(
         return;
     };
     let redeemable_assets = r2b[1].as_deref().and_then(decode_u128_saturating);
+    let preview_one_wei = r2b[2].as_deref().and_then(decode_u128_saturating);
 
     // Subcheck A: Empty or Dust ERC-4626 Vault without Virtual Shares Offset
     if total_supply < 10_000 && max_deposit > 0 {
         let has_virtual_offset = shares_for_one_unit >= one_unit.saturating_mul(1_000);
-        if vault_raw_bal > 0 && total_supply == 0 {
+        if vault_raw_bal >= one_unit && total_supply == 0 {
             findings.push(make_finding(
                 c,
                 &c.address,
@@ -634,16 +650,28 @@ async fn check_erc4626_vault(
                     "shares_per_unit": shares_for_one_unit,
                 }),
             ));
-        } else if !has_virtual_offset {
+        } else if !has_virtual_offset && preview_one_wei.unwrap_or(0) > 0 {
+            // Separate live dust-funded vaults (real TVL / active 1-wei state -> HIGH) from $0-TVL empty vaults (INFO watch-list)
+            let has_live_tvl = total_supply > 0 && total_assets >= one_unit;
+            let (sev, code) = if has_live_tvl {
+                (FindingSeverity::High, "ERC4626_DUST_SUPPLY_INFLATION_RISK")
+            } else {
+                (FindingSeverity::Info, "ERC4626_EMPTY_ZERO_TVL_VAULT")
+            };
             findings.push(make_finding(
                 c,
                 &c.address,
-                FindingSeverity::High,
-                "ERC4626_EMPTY_NO_VIRTUAL_OFFSET",
-                format!("Empty/dust ERC-4626 vault {} lacks virtual shares offset", short_addr(&c.address)),
+                sev,
+                code,
                 format!(
-                    "Live ERC-4626 vault {} has totalSupply={} (<10k wei), maxDeposit>0, and convertToShares(10^{})={} (no >=1e3 virtual shares offset), exposing first-depositor inflation / rounding griefing.",
-                    c.address, total_supply, asset_dec, shares_for_one_unit
+                    "ERC-4626 vault {} (supply={}, assets={}) lacks virtual shares offset",
+                    short_addr(&c.address),
+                    total_supply,
+                    total_assets
+                ),
+                format!(
+                    "ERC-4626 vault {} has totalSupply={} (<10k wei), totalAssets={}, maxDeposit>0, previewDeposit(1)={:?}, and convertToShares(10^{})={} (no >=1e3 virtual shares offset).",
+                    c.address, total_supply, total_assets, preview_one_wei, asset_dec, shares_for_one_unit
                 ),
                 json!({
                     "vault": c.address,
@@ -651,6 +679,7 @@ async fn check_erc4626_vault(
                     "asset_decimals": asset_dec,
                     "total_supply": total_supply,
                     "total_assets": total_assets,
+                    "preview_deposit_1wei": preview_one_wei,
                     "shares_for_one_unit": shares_for_one_unit,
                 }),
             ));

@@ -307,11 +307,12 @@ async fn fetch_and_merge_feed(
         let canon_name = canonical_project_key(&display_name);
         let canon_handle = canonical_project_key(&company_handle);
 
-        // Merge into existing program if canonical key matches, otherwise create a new deduplicated program
-        let existing_idx = key_to_idx
-            .get(&canon_name)
-            .copied()
-            .or_else(|| (!canon_handle.is_empty()).then(|| key_to_idx.get(&canon_handle).copied()).flatten());
+        // Merge ONLY by product/program name (`canon_name`), NEVER by `company.handle`
+        // so separate sub-programs from one company (e.g. "Kiln V1 Bounty" vs "Kiln OmniVault Bounty")
+        // keep their exact distinct scopes and reward caps!
+        let existing_idx = (!canon_name.is_empty())
+            .then(|| key_to_idx.get(&canon_name).copied())
+            .flatten();
 
         let (prog_slug, prog_project, effective_bounty) = if let Some(idx) = existing_idx {
             let p = &mut programs[idx];
@@ -339,9 +340,6 @@ async fn fetch_and_merge_feed(
             });
             if !canon_name.is_empty() {
                 key_to_idx.insert(canon_name.clone(), idx);
-            }
-            if !canon_handle.is_empty() {
-                key_to_idx.insert(canon_handle.clone(), idx);
             }
             (slug, display_name, max_pot)
         };
@@ -560,10 +558,6 @@ pub fn canonical_project_key(raw: &str) -> String {
         "finance",
         "network",
         "labs",
-        "v1",
-        "v2",
-        "v3",
-        "v4",
     ] {
         s = s.replace(noise, " ");
     }

@@ -31,6 +31,7 @@ cargo build --release
 
 # Phase 2: run live invariant & bytecode scan (auto-exports gitignored FINDINGS_JOURNAL.md)
 ./target/release/hiruko scan --concurrency 12
+./target/release/hiruko scan --unscanned --concurrency 12
 ./target/release/hiruko findings
 ./target/release/hiruko journal
 

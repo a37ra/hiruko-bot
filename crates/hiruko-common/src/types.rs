@@ -63,7 +63,7 @@ impl Chain {
 
     pub fn fallback_rpc_url(&self) -> Option<&'static str> {
         match self {
-            Chain::Ethereum => Some("https://eth.drpc.org"),
+            Chain::Ethereum => Some("https://eth.merkle.io"),
             Chain::Arbitrum => Some("https://arbitrum-one-rpc.publicnode.com"),
             Chain::Base => Some("https://base-rpc.publicnode.com"),
             Chain::Optimism => Some("https://optimism-rpc.publicnode.com"),

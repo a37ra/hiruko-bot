@@ -68,12 +68,20 @@ impl Storage {
                 proxy_impl TEXT,
                 first_seen_utc INTEGER NOT NULL,
                 last_seen_utc INTEGER NOT NULL,
+                last_scanned_utc INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chain, address)
             );
             "#,
         )
         .execute(&self.pool)
         .await?;
+
+        // Backfill column on existing SQLite DBs created before Phase 2.1
+        let _ = sqlx::query(
+            "ALTER TABLE scoped_contracts ADD COLUMN last_scanned_utc INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
 
         sqlx::query(
             r#"
@@ -306,6 +314,52 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    pub async fn load_unscanned_contracts(&self) -> Result<Vec<ScopedContract>> {
+        let rows = sqlx::query_as::<
+            _,
+            (String, String, String, String, i64, String, String, Option<String>),
+        >(
+            r#"
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl
+            FROM scoped_contracts
+            WHERE last_scanned_utc = 0
+            ORDER BY max_bounty_usd DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (ch, addr, slug, proj, max_b, desc, url, impl_addr) in rows {
+            if let Some(chain) = Chain::from_slug(&ch) {
+                out.push(ScopedContract {
+                    chain,
+                    address: addr,
+                    program_slug: slug,
+                    project_name: proj,
+                    max_bounty_usd: max_b,
+                    description: desc,
+                    source_url: url,
+                    proxy_impl: impl_addr,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_contract_scanned(&self, chain: Chain, address: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE scoped_contracts SET last_scanned_utc = ?1 WHERE chain = ?2 AND address = ?3",
+        )
+        .bind(now)
+        .bind(chain.as_str())
+        .bind(address)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn update_proxy_impl(
@@ -603,9 +657,20 @@ impl Storage {
         Ok(rows)
     }
 
-    /// Writes a local gitignored Markdown triage journal (`FINDINGS_JOURNAL.md`) from SQLite findings & incidents.
+    /// Writes a local gitignored Markdown triage journal (`FINDINGS_JOURNAL.md`) from SQLite findings & incidents,
+    /// preserving any existing `<!-- MANUAL_TRIAGE_START --> ... <!-- MANUAL_TRIAGE_END -->` block.
     pub async fn export_markdown_journal(&self, path: &Path) -> Result<usize> {
-        let findings = self.top_findings(1, 500).await?;
+        let preserved_manual = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|existing| {
+                let s_tag = "<!-- MANUAL_TRIAGE_START -->";
+                let e_tag = "<!-- MANUAL_TRIAGE_END -->";
+                let start = existing.find(s_tag)?;
+                let end = existing.find(e_tag)? + e_tag.len();
+                (end > start).then(|| existing[start..end].to_string())
+            });
+
+        let findings = self.top_findings(1, 1000).await?;
         let incidents = self.recent_incidents(50).await?;
 
         let mut out = String::new();
@@ -616,6 +681,11 @@ impl Storage {
             chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
         ));
 
+        if let Some(manual_block) = preserved_manual {
+            out.push_str(&manual_block);
+            out.push_str("\n\n");
+        }
+
         let highs: Vec<&InvariantFinding> = findings
             .iter()
             .filter(|f| f.severity.rank() >= 3)
@@ -624,13 +694,15 @@ impl Storage {
             .iter()
             .filter(|f| f.severity.rank() == 2)
             .collect();
+        let infos: usize = findings.iter().filter(|f| f.severity.rank() == 1).count();
 
         out.push_str(&format!(
-            "## Summary ({} findings, {} drain incidents)\n\n- **CRITICAL / HIGH**: {}\n- **MEDIUM**: {}\n- **Recorded Drain Incidents**: {}\n\n",
+            "## Summary ({} findings, {} drain incidents)\n\n- **CRITICAL / HIGH**: {}\n- **MEDIUM**: {}\n- **INFO (Watchlist)**: {}\n- **Recorded Drain Incidents**: {}\n\n",
             findings.len(),
             incidents.len(),
             highs.len(),
             meds.len(),
+            infos,
             incidents.len()
         ));
 

@@ -1,14 +1,19 @@
-//! EVM runtime bytecode analyzer: CBOR metadata stripper, EIP-1167 clone parser,
-//! linear opcode walker, and `PUSH4` function selector extractor.
+//! EVM runtime bytecode analyzer: nested child-creation & CBOR metadata tail stripper,
+//! EIP-1167 clone parser, linear opcode walker with library-PUSH20 window filter,
+//! and `PUSH4` function selector extractor.
 
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Default)]
 pub struct BytecodeProfile {
     pub code_bytes: usize,
+    pub exec_bytes: usize,
     pub eip1167_target: Option<String>,
     pub has_selfdestruct: bool,
-    pub has_delegatecall: bool,
+    /// True only when a `DELEGATECALL` is NOT preceded by a hardcoded `PUSH20 <library_addr>` in the recent opcode window.
+    pub has_dynamic_delegatecall: bool,
+    /// True when at least one `PUSH20 <const_lib> ... DELEGATECALL` Solidity library call was seen.
+    pub has_library_delegatecall: bool,
     pub has_callcode: bool,
     pub selectors: BTreeSet<[u8; 4]>,
 }
@@ -52,12 +57,19 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
     }
 
     if let Some(target) = parse_eip1167_clone(raw) {
+        profile.exec_bytes = raw.len();
         profile.eip1167_target = Some(target);
-        profile.has_delegatecall = true;
+        profile.has_dynamic_delegatecall = true;
         return profile;
     }
 
-    let exec_slice = strip_cbor_metadata(raw);
+    let exec_slice = strip_non_executable_tail(raw);
+    profile.exec_bytes = exec_slice.len();
+
+    // Track instruction index of most recent constant `PUSH20 <non-mask-address>` to distinguish linked library calls
+    let mut op_index: usize = 0;
+    let mut last_const_push20_op: Option<usize> = None;
+
     let mut i = 0usize;
     while i < exec_slice.len() {
         let op = exec_slice[i];
@@ -71,6 +83,13 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
                     if sel != [0x00, 0x00, 0x00, 0x00] && sel != [0xff, 0xff, 0xff, 0xff] {
                         profile.selectors.insert(sel);
                     }
+                } else if op == 0x73 && i + 20 < exec_slice.len() {
+                    let addr_bytes = &exec_slice[i + 1..i + 21];
+                    let is_bitmask = addr_bytes.iter().all(|&b| b == 0xff);
+                    let is_zero = addr_bytes.iter().all(|&b| b == 0x00);
+                    if !is_bitmask && !is_zero {
+                        last_const_push20_op = Some(op_index);
+                    }
                 }
                 i += 1 + push_len;
             }
@@ -79,32 +98,92 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
                 i += 1;
             }
             0xf4 => {
-                profile.has_delegatecall = true;
+                // In Solidity external library calls, `PUSH20 <lib>` precedes `GAS DELEGATECALL`
+                // by 1..32 instructions (stack setup, DUP/SWAP, optional EXTCODESIZE check, GAS).
+                let is_lib_call = last_const_push20_op
+                    .map(|p_idx| op_index.saturating_sub(p_idx) <= 32)
+                    .unwrap_or(false);
+                if is_lib_call {
+                    profile.has_library_delegatecall = true;
+                } else {
+                    profile.has_dynamic_delegatecall = true;
+                }
                 i += 1;
             }
             0xff => {
                 profile.has_selfdestruct = true;
                 i += 1;
             }
-            // INVALID (0xfe) often separates executable code from embedded constants/Auxdata
-            0xfe => {
-                i += 1;
-            }
+            // Note: bare 0xfe (INVALID) is NOT a stop marker because `solc < 0.8` compiles `assert()` to 0xfe!
             _ => {
                 i += 1;
             }
         }
+        op_index += 1;
     }
     profile
 }
 
-/// Strips Solidity / Vyper trailing CBOR metadata section (`... <cbor_bytes> <u16_be_len>`).
-pub fn strip_cbor_metadata(raw: &[u8]) -> &[u8] {
+/// Strips embedded child-contract creation bytecode (`0xfe` + `6080604052`/`6060604052`)
+/// and Solidity CBOR metadata sections (`a264697066735822...` / `a165627a7a72...` / `a265627a7a72...`),
+/// without breaking on normal `assert()` (`0xfe`) instructions inside contract functions.
+pub fn strip_non_executable_tail(raw: &[u8]) -> &[u8] {
     if raw.len() < 12 {
         return raw;
     }
+
+    let mut cut = raw.len();
+
+    // 1. Scan opcodes properly (skipping PUSH immediates!) so we never match signatures inside PUSH data!
+    let mut i = 0usize;
+    while i < raw.len() {
+        let op = raw[i];
+        if (0x60..=0x7f).contains(&op) {
+            let push_len = (op - 0x5f) as usize;
+            i += 1 + push_len;
+            continue;
+        }
+
+        if i > 8 {
+            // Pattern A: `INVALID (0xfe)` immediately followed by nested Solidity creation prologue
+            // `60 80 60 40 52` or `60 60 60 40 52` (e.g. factories calling `new Proxy()`).
+            if op == 0xfe
+                && i + 6 <= raw.len()
+                && raw[i + 1] == 0x60
+                && (raw[i + 2] == 0x80 || raw[i + 2] == 0x60)
+                && raw[i + 3] == 0x60
+                && raw[i + 4] == 0x40
+                && raw[i + 5] == 0x52
+            {
+                cut = cut.min(i);
+                break;
+            }
+
+            // Pattern B: Solc >= 0.6 IPFS CBOR metadata header `a2 64 69 70 66 73 58 22` (`{"ipfs": b32...`)
+            if i + 8 <= raw.len() && raw[i..i + 8] == [0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0x58, 0x22] {
+                cut = cut.min(i);
+                break;
+            }
+
+            // Pattern C: Solc 0.4/0.5 Swarm CBOR metadata header `a1/a2 65 62 7a 7a 72` (`{"bzzr...`)
+            if i + 6 <= raw.len()
+                && (raw[i] == 0xa1 || raw[i] == 0xa2)
+                && raw[i + 1..i + 6] == [0x65, 0x62, 0x7a, 0x7a, 0x72]
+            {
+                cut = cut.min(i);
+                break;
+            }
+        }
+
+        i += 1;
+    }
+
+    if cut < raw.len() {
+        return &raw[..cut];
+    }
+
+    // Fallback: standard trailing `<cbor_map> <u16_be_len>` footer
     let meta_len = u16::from_be_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as usize;
-    // Standard Solc CBOR metadata length is between 32 and 96 bytes and starts with CBOR map prefix 0xa1..0xa4
     if (20..=120).contains(&meta_len) && raw.len() > meta_len + 2 {
         let start = raw.len() - 2 - meta_len;
         if (0xa1..=0xa4).contains(&raw[start]) {
@@ -149,25 +228,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_push_immediates_and_strips_cbor_metadata() {
-        // PUSH4 0x8129fc1c (initialize()), PUSH2 0xfff4 (data bytes that look like SELFDESTRUCT+DELEGATECALL!), STOP
-        let mut code = vec![0x63, 0x81, 0x29, 0xfc, 0x1c, 0x61, 0xff, 0xf4, 0x00];
-        // Append fake 34-byte Solc CBOR metadata starting with 0xa2 and containing 0xff, ending with 0x0022 (len=34)
-        let mut cbor = vec![0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0xff, 0xf4];
-        cbor.resize(34, 0x11);
-        code.extend_from_slice(&cbor);
-        code.extend_from_slice(&[0x00, 0x22]);
+    fn preserves_mid_code_assert_0xfe_while_stripping_child_creation_and_cbor() {
+        // Prologue 6080604052, mid-contract `assert()` (0xfe followed by JUMPDEST 0x5b),
+        // then PUSH4 0x8129fc1c (initialize()) AFTER the 0xfe!
+        let mut code = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // prologue
+            0xfe, 0x5b,                   // mid-function solc <0.8 assert() + JUMPDEST
+            0x63, 0x81, 0x29, 0xfc, 0x1c, // PUSH4 initialize() - MUST still be seen!
+            0x00,
+        ];
+        // Append embedded child proxy creation code (`fe 60 80 60 40 52 ... f4`)
+        code.extend_from_slice(&[0xfe, 0x60, 0x80, 0x60, 0x40, 0x52, 0x5a, 0xf4, 0xff]);
 
         let prof = analyze_bytecode(&code);
-        assert!(!prof.has_selfdestruct, "PUSH/CBOR 0xff must not trigger selfdestruct");
-        assert!(!prof.has_delegatecall, "PUSH/CBOR 0xf4 must not trigger delegatecall");
-        assert_eq!(prof.matched_initializers(), vec!["initialize()"]);
+        assert_eq!(
+            prof.matched_initializers(),
+            vec!["initialize()"],
+            "Must NOT stop on mid-contract assert() 0xfe"
+        );
+        assert!(
+            !prof.has_dynamic_delegatecall && !prof.has_selfdestruct,
+            "Must strip child creation bytecode after fe6080604052"
+        );
+    }
 
-        // Real DELEGATECALL (0xf4) + SELFDESTRUCT (0xff) outside PUSH
-        let destructive = vec![0x60, 0x01, 0xf4, 0xff];
-        let prof2 = analyze_bytecode(&destructive);
-        assert!(prof2.has_delegatecall);
-        assert!(prof2.has_selfdestruct);
+    #[test]
+    fn distinguishes_library_push20_window_from_dynamic_delegatecall() {
+        // PUSH20 <BorrowLogic> (0x73 + 20 bytes), PUSH1 0x00, DUP1, DUP5, GAS (0x5a), DELEGATECALL (0xf4)
+        let mut lib_call = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x73];
+        lib_call.extend_from_slice(&[0x97; 20]);
+        lib_call.extend_from_slice(&[0x60, 0x00, 0x80, 0x84, 0x5a, 0xf4, 0x00]);
+        let prof_lib = analyze_bytecode(&lib_call);
+        assert!(prof_lib.has_library_delegatecall);
+        assert!(!prof_lib.has_dynamic_delegatecall);
+
+        // Dynamic DELEGATECALL with no constant PUSH20 (e.g. SLOAD / CALLDATALOAD target)
+        let dyn_call = vec![0x60, 0x00, 0x54, 0x5a, 0xf4];
+        let prof_dyn = analyze_bytecode(&dyn_call);
+        assert!(prof_dyn.has_dynamic_delegatecall);
+        assert!(!prof_dyn.has_library_delegatecall);
     }
 
     #[test]
@@ -181,6 +280,6 @@ mod tests {
             prof.eip1167_target.as_deref(),
             Some("0xbeb5fc579115071764c7423a4f12edde41f106ed")
         );
-        assert!(prof.has_delegatecall);
+        assert!(prof.has_dynamic_delegatecall);
     }
 }

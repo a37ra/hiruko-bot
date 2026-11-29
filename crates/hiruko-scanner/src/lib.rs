@@ -24,6 +24,7 @@ pub struct ScanOptions {
     pub project_filter: Option<String>,
     pub limit: Option<usize>,
     pub concurrency: usize,
+    pub only_unscanned: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +69,9 @@ pub async fn scan_and_persist_one(
             alerts.push(RadarAlert::InvariantTriggered(f.clone()));
         }
     }
+    let _ = storage
+        .mark_contract_scanned(contract.chain, &contract.address)
+        .await;
     Ok((discovered, alerts))
 }
 
@@ -77,7 +81,11 @@ pub async fn run_scope_invariant_scan(
     opts: &ScanOptions,
 ) -> Result<ScanSummary> {
     let http = build_scanner_http()?;
-    let mut contracts = storage.load_scoped_contracts().await?;
+    let mut contracts = if opts.only_unscanned {
+        storage.load_unscanned_contracts().await?
+    } else {
+        storage.load_scoped_contracts().await?
+    };
 
     if let Some(ch) = opts.chain_filter {
         contracts.retain(|c| c.chain == ch);
