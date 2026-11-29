@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
-use hiruko_common::RadarAlert;
+use hiruko_common::{bounty_program_url, Chain, RadarAlert};
 use hiruko_storage::Storage;
+use hiruko_tracer::{build_tracer_http, format_trace_dossier, trace_address};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -149,11 +150,11 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             max_bounty_usd,
             contracts_count,
         } => format!(
-            "[NEW BOUNTY] {} (max ${})\nScope contracts indexed: {}\nhttps://immunefi.com/bug-bounty/{}/",
+            "[NEW BOUNTY] {} (max ${})\nScope contracts indexed: {}\n{}",
             project,
             fmt_usd(*max_bounty_usd),
             contracts_count,
-            slug
+            bounty_program_url(slug)
         ),
         RadarAlert::NewScopedContracts {
             slug,
@@ -170,7 +171,7 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             for (ch, addr) in contracts.iter().take(8) {
                 s.push_str(&format!("- [{}] {}\n", ch, ch.explorer_address_url(addr)));
             }
-            s.push_str(&format!("https://immunefi.com/bug-bounty/{}/", slug));
+            s.push_str(&bounty_program_url(slug));
             s
         }
         RadarAlert::ContractUpgraded {
@@ -187,7 +188,7 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             diff,
         } => {
             let mut s = format!(
-                "[UPGRADE DETECTED] {} on {} (bounty up to ${})\nEvent: {} at block/slot {}\nTarget: {}\nOld impl: {}\nNew impl: {}\nTx: {}\nImmunefi: https://immunefi.com/bug-bounty/{}/\n",
+                "[UPGRADE DETECTED] {} on {} (bounty up to ${})\nEvent: {} at block/slot {}\nTarget: {}\nOld impl: {}\nNew impl: {}\nTx: {}\nBounty: {}\n",
                 project,
                 chain,
                 fmt_usd(*max_bounty_usd),
@@ -197,7 +198,7 @@ pub fn format_alert(alert: &RadarAlert) -> String {
                 old_impl.as_deref().unwrap_or("unknown"),
                 chain.explorer_address_url(new_impl),
                 chain.explorer_tx_url(tx_hash),
-                program_slug
+                bounty_program_url(program_slug)
             );
             s.push_str(&format!(
                 "\nDiff summary:\n- Verified source: old={} new={} (name={})\n- Bytecode size: {}B -> {}B\n",
@@ -236,7 +237,7 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             s
         }
         RadarAlert::InvariantTriggered(f) => format!(
-            "[INVARIANT {}] {} on {} (bounty up to ${})\nCheck: {}\nTitle: {}\n{}\nScoped: {}\nTarget: {}\nImmunefi: https://immunefi.com/bug-bounty/{}/",
+            "[INVARIANT {}] {} on {} (bounty up to ${})\nCheck: {}\nTitle: {}\n{}\nScoped: {}\nTarget: {}\nBounty: {}",
             f.severity,
             f.project_name,
             f.chain,
@@ -246,7 +247,19 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             f.summary,
             f.chain.explorer_address_url(&f.scoped_address),
             f.chain.explorer_address_url(&f.target_address),
-            f.program_slug
+            bounty_program_url(&f.program_slug)
+        ),
+        RadarAlert::AnomalousDrainDetected(inc) => format!(
+            "[ANOMALOUS OUTFLOW / EXPLOIT ALERT] {} on {}\nEstimated Outflow: ~${} ({})\nVictim Contract: {}\nSuspect Recipient: {}\nTx: {}\nBounty: {}\n\n{}",
+            inc.project_name,
+            inc.chain,
+            fmt_usd(inc.amount_usd),
+            inc.token_symbol,
+            inc.chain.explorer_address_url(&inc.victim_contract),
+            inc.chain.explorer_address_url(&inc.suspect_recipient),
+            inc.chain.explorer_tx_url(&inc.tx_hash),
+            bounty_program_url(&inc.program_slug),
+            format_trace_dossier(&inc.trace)
         ),
     }
 }
@@ -262,14 +275,7 @@ pub fn spawn_command_loop(client: TelegramClient, storage: Storage) {
             };
             for (uid, text) in updates {
                 offset = uid + 1;
-                let cmd = text
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .split('@')
-                    .next()
-                    .unwrap_or("");
-                if let Some(reply) = handle_command(cmd, &storage).await {
+                if let Some(reply) = handle_command_line(&text, &storage).await {
                     let _ = client.send_text(&reply).await;
                 }
             }
@@ -277,10 +283,19 @@ pub fn spawn_command_loop(client: TelegramClient, storage: Storage) {
     });
 }
 
-async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
+async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let cmd = parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+
     match cmd {
         "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar\n\nCommands:\n/status - Watched scope, upgrades & finding counters\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/top - Top bounty programs in scope\n/recent - Latest detected contract upgrades\n/help - Show this message"
+            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
                 .to_string(),
         ),
         "/status" | "/scope" => {
@@ -294,14 +309,15 @@ async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!(
-                "Hiruko Radar Status:\n- Active Immunefi programs: {}\n- Watched contracts: {} ({})\n- Identified proxies/programs: {}\n- Upgrades captured: {}\n- Invariant findings: {} total ({} HIGH/CRITICAL)",
+                "Hiruko Radar Status:\n- Active programs (Immunefi + Cantina + Spearbit): {}\n- Unique watched contracts: {} ({})\n- Identified proxies/programs: {}\n- Upgrades captured: {}\n- Invariant findings: {} total ({} HIGH/CRITICAL)\n- Drain incidents: {}",
                 st.total_programs,
                 st.total_contracts,
                 chains,
                 st.known_proxies,
                 st.recorded_upgrades,
                 st.total_findings,
-                st.high_crit_findings
+                st.high_crit_findings,
+                st.recorded_incidents
             ))
         }
         "/findings" | "/high" => {
@@ -329,6 +345,47 @@ async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
             }
             Some(out)
         }
+        "/trace" => {
+            if parts.len() < 3 {
+                return Some("Usage: /trace <ethereum|arbitrum|base|optimism|solana> <address>".to_string());
+            }
+            let Some(chain) = Chain::from_slug(parts[1]) else {
+                return Some(format!("Unsupported chain: {}", parts[1]));
+            };
+            let addr = parts[2];
+            let Ok(http) = build_tracer_http() else {
+                return Some("Failed to initialize HTTP client.".to_string());
+            };
+            match trace_address(&http, chain, addr).await {
+                Ok(rep) => {
+                    let _ = storage.save_trace_report(chain, &rep).await;
+                    Some(format_trace_dossier(&rep))
+                }
+                Err(e) => Some(format!("Trace failed: {e}")),
+            }
+        }
+        "/incidents" => {
+            let Ok(rows) = storage.recent_incidents(8).await else {
+                return Some("Failed to query drain incidents.".to_string());
+            };
+            if rows.is_empty() {
+                return Some("No anomalous outflow incidents recorded.".to_string());
+            }
+            let mut out = String::from("Recent Anomalous Outflows:\n");
+            for (ch, proj, victim, suspect, sym, usd, tx, _ts) in rows {
+                out.push_str(&format!(
+                    "- {} ({}): ~${} {} | {} -> {} | tx={}\n",
+                    proj,
+                    ch,
+                    fmt_usd(usd),
+                    sym,
+                    &victim[..victim.len().min(10)],
+                    &suspect[..suspect.len().min(10)],
+                    &tx[..tx.len().min(12)]
+                ));
+            }
+            Some(out)
+        }
         "/top" => {
             let Ok(rows) = storage.top_programs(10).await else {
                 return Some("Failed to query top programs.".to_string());
@@ -336,7 +393,7 @@ async fn handle_command(cmd: &str, storage: &Storage) -> Option<String> {
             if rows.is_empty() {
                 return Some("Scope is empty - run sync first.".to_string());
             }
-            let mut out = String::from("Top Watched Immunefi Programs:\n");
+            let mut out = String::from("Top Watched Bounty Programs:\n");
             for (proj, _slug, max_b, cnt) in rows {
                 out.push_str(&format!(
                     "- {}: up to ${} ({} contracts)\n",

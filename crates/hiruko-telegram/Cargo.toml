@@ -7,6 +7,7 @@ authors.workspace = true
 [dependencies]
 hiruko-common = { path = "../hiruko-common" }
 hiruko-storage = { path = "../hiruko-storage" }
+hiruko-tracer = { path = "../hiruko-tracer" }
 tokio = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }

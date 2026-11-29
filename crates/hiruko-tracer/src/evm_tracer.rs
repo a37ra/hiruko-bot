@@ -1,0 +1,737 @@
+//! EVM ZachXBT-style forensic tracer:
+//! - Contract deployer & ENS resolution
+//! - Backward pre-hack gas funder walk (external + internal txs for Tornado/Railgun/Bridge funding)
+//! - Sibling cluster discovery from personal dispatcher wallets
+//! - Forward peel-chain, ERC-20 dispersion, mixer & cross-chain bridge exit tracking
+//! - Parallel 4-chain EOA reuse footprint (`Ethereum`, `Arbitrum`, `Base`, `Optimism`)
+
+use crate::labels::{is_terminal_attribution, lookup_entity};
+use anyhow::Result;
+use futures_util::future::join_all;
+use hiruko_common::{
+    Chain, CrossChainFootprint, EntityCategory, ForensicTraceReport, TraceEdge,
+};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+fn blockscout_base(chain: Chain) -> Option<&'static str> {
+    match chain {
+        Chain::Ethereum => Some("https://eth.blockscout.com/api/v2"),
+        Chain::Arbitrum => Some("https://arbitrum.blockscout.com/api/v2"),
+        Chain::Base => Some("https://base.blockscout.com/api/v2"),
+        Chain::Optimism => Some("https://optimism.blockscout.com/api/v2"),
+        Chain::Solana => None,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BsAddressInfo {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ens_domain_name: Option<String>,
+    #[serde(default)]
+    creator_address_hash: Option<String>,
+    #[serde(default)]
+    creation_transaction_hash: Option<String>,
+    #[serde(default)]
+    is_contract: Option<bool>,
+    #[serde(default)]
+    is_verified: Option<bool>,
+    #[serde(default)]
+    public_tags: Option<Vec<BsTag>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsTag {
+    #[serde(default)]
+    display_name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BsTxList {
+    #[serde(default)]
+    items: Vec<BsTxItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsTxItem {
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    transaction_hash: Option<String>,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    from: Option<BsParty>,
+    #[serde(default)]
+    to: Option<BsParty>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsParty {
+    #[serde(default)]
+    hash: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ens_domain_name: Option<String>,
+    #[serde(default)]
+    is_contract: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BsTokenTransferList {
+    #[serde(default)]
+    items: Vec<BsTokenTransfer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsTokenTransfer {
+    #[serde(default)]
+    transaction_hash: Option<String>,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    to: Option<BsParty>,
+    #[serde(default)]
+    token: Option<BsTokenMeta>,
+    #[serde(default)]
+    total: Option<BsTokenTotal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsTokenMeta {
+    #[serde(default)]
+    symbol: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BsTokenTotal {
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    decimals: Option<String>,
+}
+
+pub async fn trace_evm_address(
+    http: &Client,
+    chain: Chain,
+    raw_addr: &str,
+) -> Result<ForensicTraceReport> {
+    let subject = raw_addr.trim().to_ascii_lowercase();
+    let mut rep = ForensicTraceReport {
+        subject_address: subject.clone(),
+        primary_chain: Some(chain),
+        ..Default::default()
+    };
+
+    if let Some(tag) = lookup_entity(&subject) {
+        rep.subject_label = Some(tag.label.to_string());
+    }
+
+    let Some(bs_base) = blockscout_base(chain) else {
+        return Ok(rep);
+    };
+
+    // 1. Inspect target metadata (contract creator, ENS, verification status)
+    let info = fetch_bs_address_info(http, bs_base, &subject).await;
+    rep.is_contract = info.is_contract.unwrap_or(false);
+    if rep.ens_name.is_none() {
+        rep.ens_name = info.ens_domain_name.clone();
+    }
+    if rep.subject_label.is_none() {
+        rep.subject_label = info
+            .public_tags
+            .as_ref()
+            .and_then(|v| v.first())
+            .map(|t| t.display_name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| info.name.clone().filter(|s| !s.is_empty()));
+    }
+
+    if rep.is_contract && !info.is_verified.unwrap_or(false) {
+        rep.detected_patterns
+            .push("UNVERIFIED_CONTRACT_TARGET".to_string());
+    }
+
+    let mut eoa_anchor = subject.clone();
+    if let Some(creator) = info.creator_address_hash.as_ref() {
+        let creator_lc = creator.to_ascii_lowercase();
+        let tx_h = info.creation_transaction_hash.clone().unwrap_or_default();
+        rep.contract_deployer = Some(creator_lc.clone());
+        rep.creation_tx = if tx_h.is_empty() { None } else { Some(tx_h.clone()) };
+        rep.backward_hops.push(TraceEdge {
+            direction: "backward_funding".to_string(),
+            hop: 0,
+            chain,
+            from: creator_lc.clone(),
+            to: subject.clone(),
+            from_label: resolve_party_label(&creator_lc, None, None),
+            to_label: rep.subject_label.clone(),
+            asset: "DEPLOY".to_string(),
+            amount_display: "contract_creation".to_string(),
+            tx_hash: tx_h,
+            timestamp: 0,
+            note: "Contract deployed by EOA".to_string(),
+        });
+        eoa_anchor = creator_lc;
+    }
+
+    // 2. Backward Pre-Hack Gas Funder Walk (up to 3 hops)
+    let mut visited_back = HashSet::new();
+    visited_back.insert(subject.clone());
+    visited_back.insert(eoa_anchor.clone());
+    let mut curr_back = eoa_anchor.clone();
+    let mut first_funder_for_siblings: Option<String> = None;
+
+    for hop in 1..=3u32 {
+        if let Some(tag) = lookup_entity(&curr_back) {
+            if is_terminal_attribution(tag.category) {
+                rep.origin_gas_funder = Some(curr_back.clone());
+                rep.origin_entity_label = Some(tag.label.to_string());
+                record_funding_pattern(&mut rep.detected_patterns, tag.category, tag.label);
+                break;
+            }
+        }
+
+        let Some(funding_edge) = find_earliest_eth_funding(http, bs_base, chain, &curr_back, hop).await else {
+            break;
+        };
+
+        let funder = funding_edge.from.clone();
+        let funder_lbl = funding_edge.from_label.clone();
+        rep.backward_hops.push(funding_edge);
+
+        if hop == 1 {
+            first_funder_for_siblings = Some(funder.clone());
+        }
+        rep.origin_gas_funder = Some(funder.clone());
+        if let Some(ref lbl) = funder_lbl {
+            rep.origin_entity_label = Some(lbl.clone());
+        }
+
+        if let Some(tag) = lookup_entity(&funder) {
+            if is_terminal_attribution(tag.category) {
+                rep.origin_entity_label = Some(tag.label.to_string());
+                record_funding_pattern(&mut rep.detected_patterns, tag.category, tag.label);
+                break;
+            }
+        }
+        if !visited_back.insert(funder.clone()) {
+            break;
+        }
+        curr_back = funder;
+    }
+
+    // 3. Sibling Wallet Cluster Discovery (if Hop-1 funder is an unlabeled low-nonce personal wallet)
+    if let Some(ref funder1) = first_funder_for_siblings {
+        if lookup_entity(funder1).is_none() {
+            let siblings = find_sibling_recipients(http, bs_base, funder1, &eoa_anchor).await;
+            if !siblings.is_empty() {
+                rep.detected_patterns.push(format!(
+                    "SHARED_GAS_FUNDER_CLUSTER ({} sibling wallet(s))",
+                    siblings.len()
+                ));
+                rep.sibling_wallets = siblings;
+            }
+        }
+    }
+
+    // 4. Forward Peel-Chain, Token Splits & Bridge/Mixer Exits (up to 3 hops)
+    let mut visited_fwd = HashSet::new();
+    visited_fwd.insert(subject.clone());
+    let mut curr_fwd = subject.clone();
+    let mut peel_hops_count = 0u32;
+
+    for hop in 1..=3u32 {
+        let (edges, next_peel_candidate) =
+            collect_forward_outflows(http, bs_base, chain, &curr_fwd, hop).await;
+        if edges.is_empty() {
+            break;
+        }
+        for e in edges {
+            if let Some(tag) = lookup_entity(&e.to) {
+                match tag.category {
+                    EntityCategory::MixerPrivacy => {
+                        push_unique(
+                            &mut rep.detected_patterns,
+                            format!("PRIVACY_MIXER_EXIT ({})", tag.label),
+                        );
+                    }
+                    EntityCategory::Bridge => {
+                        push_unique(
+                            &mut rep.detected_patterns,
+                            format!("CROSS_CHAIN_BRIDGE_EXIT ({})", tag.label),
+                        );
+                    }
+                    EntityCategory::InstantSwap => {
+                        push_unique(
+                            &mut rep.detected_patterns,
+                            format!("INSTANT_SWAP_LAUNDERING ({})", tag.label),
+                        );
+                    }
+                    EntityCategory::Exchange => {
+                        push_unique(
+                            &mut rep.detected_patterns,
+                            format!("CEX_DEPOSIT_ENDPOINT ({})", tag.label),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            rep.forward_hops.push(e);
+        }
+
+        if let Some(next_wallet) = next_peel_candidate {
+            if lookup_entity(&next_wallet).is_none() && visited_fwd.insert(next_wallet.clone()) {
+                peel_hops_count += 1;
+                curr_fwd = next_wallet;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if peel_hops_count >= 1 {
+        push_unique(
+            &mut rep.detected_patterns,
+            format!("PEEL_CHAIN_CONTINUATION ({} intermediate hop(s))", peel_hops_count),
+        );
+    }
+
+    // 5. Parallel 4-chain EOA reuse footprint on `eoa_anchor`
+    let futs = Chain::evm_chains()
+        .iter()
+        .map(|&ch| fetch_chain_footprint(http, ch, &eoa_anchor));
+    let footprints: Vec<CrossChainFootprint> = join_all(futs).await.into_iter().flatten().collect();
+    let active_chains: Vec<String> = footprints
+        .iter()
+        .filter(|fp| fp.tx_count > 0 || fp.native_balance != "0.0000 ETH" || fp.is_contract)
+        .map(|fp| fp.chain.as_str().to_string())
+        .collect();
+    if active_chains.len() >= 2 {
+        push_unique(
+            &mut rep.detected_patterns,
+            format!("MULTI_CHAIN_ADDRESS_REUSE ({})", active_chains.join(", ")),
+        );
+    }
+    rep.cross_chain_presence = footprints;
+
+    Ok(rep)
+}
+
+async fn fetch_bs_address_info(http: &Client, bs_base: &str, addr: &str) -> BsAddressInfo {
+    let url = format!("{bs_base}/addresses/{addr}");
+    let Ok(resp) = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+    else {
+        return BsAddressInfo::default();
+    };
+    if !resp.status().is_success() {
+        return BsAddressInfo::default();
+    }
+    resp.json::<BsAddressInfo>().await.unwrap_or_default()
+}
+
+async fn find_earliest_eth_funding(
+    http: &Client,
+    bs_base: &str,
+    chain: Chain,
+    addr: &str,
+    hop: u32,
+) -> Option<TraceEdge> {
+    // 1. Check direct external incoming ETH transactions (`filter=to`)
+    let ext_url = format!("{bs_base}/addresses/{addr}/transactions?filter=to");
+    if let Ok(resp) = http
+        .get(&ext_url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+    {
+        if let Ok(list) = resp.json::<BsTxList>().await {
+            // Items are ordered newest-first; scan in reverse for the oldest positive ETH transfer
+            for item in list.items.iter().rev() {
+                let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
+                if wei == 0 {
+                    continue;
+                }
+                let Some(from_p) = item.from.as_ref() else { continue };
+                let from_lc = from_p.hash.to_ascii_lowercase();
+                if from_lc.is_empty() || from_lc == addr {
+                    continue;
+                }
+                let lbl = resolve_party_label(
+                    &from_lc,
+                    from_p.ens_domain_name.as_deref(),
+                    from_p.name.as_deref(),
+                );
+                return Some(TraceEdge {
+                    direction: "backward_funding".to_string(),
+                    hop,
+                    chain,
+                    from: from_lc,
+                    to: addr.to_string(),
+                    from_label: lbl,
+                    to_label: lookup_entity(addr).map(|t| t.label.to_string()),
+                    asset: "ETH".to_string(),
+                    amount_display: fmt_eth(wei),
+                    tx_hash: item.hash.clone().unwrap_or_default(),
+                    timestamp: parse_iso_ts(item.timestamp.as_deref()),
+                    note: "External ETH gas funding".to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. Fallback: Check internal incoming ETH transactions (captures Tornado Cash / Railgun / Bridge relayer payouts!)
+    let int_url = format!("{bs_base}/addresses/{addr}/internal-transactions?filter=to");
+    if let Ok(resp) = http
+        .get(&int_url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+    {
+        if let Ok(list) = resp.json::<BsTxList>().await {
+            for item in list.items.iter().rev() {
+                let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
+                if wei == 0 {
+                    continue;
+                }
+                let Some(from_p) = item.from.as_ref() else { continue };
+                let from_lc = from_p.hash.to_ascii_lowercase();
+                if from_lc.is_empty() || from_lc == addr {
+                    continue;
+                }
+                let lbl = resolve_party_label(
+                    &from_lc,
+                    from_p.ens_domain_name.as_deref(),
+                    from_p.name.as_deref(),
+                );
+                let tx_h = item
+                    .transaction_hash
+                    .clone()
+                    .or_else(|| item.hash.clone())
+                    .unwrap_or_default();
+                return Some(TraceEdge {
+                    direction: "backward_funding".to_string(),
+                    hop,
+                    chain,
+                    from: from_lc,
+                    to: addr.to_string(),
+                    from_label: lbl,
+                    to_label: lookup_entity(addr).map(|t| t.label.to_string()),
+                    asset: "ETH".to_string(),
+                    amount_display: fmt_eth(wei),
+                    tx_hash: tx_h,
+                    timestamp: parse_iso_ts(item.timestamp.as_deref()),
+                    note: "Internal ETH funding (contract/relayer/mixer)".to_string(),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+async fn find_sibling_recipients(
+    http: &Client,
+    bs_base: &str,
+    funder: &str,
+    exclude_child: &str,
+) -> Vec<String> {
+    let url = format!("{bs_base}/addresses/{funder}/transactions?filter=from");
+    let Ok(resp) = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return vec![];
+    };
+    let Ok(list) = resp.json::<BsTxList>().await else {
+        return vec![];
+    };
+    // High-volume hubs (> 25 outgoing items on page 1) are public services/faucets rather than personal clusters
+    if list.items.len() > 25 {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for item in &list.items {
+        let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
+        if wei == 0 {
+            continue;
+        }
+        if let Some(to_p) = item.to.as_ref() {
+            if to_p.is_contract.unwrap_or(false) {
+                continue;
+            }
+            let addr = to_p.hash.to_ascii_lowercase();
+            if !addr.is_empty()
+                && addr != exclude_child
+                && addr != funder
+                && lookup_entity(&addr).is_none()
+                && !out.contains(&addr)
+            {
+                let annotated = if let Some(ens) = to_p.ens_domain_name.as_deref() {
+                    format!("{addr} ({ens})")
+                } else {
+                    addr
+                };
+                out.push(annotated);
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn collect_forward_outflows(
+    http: &Client,
+    bs_base: &str,
+    chain: Chain,
+    addr: &str,
+    hop: u32,
+) -> (Vec<TraceEdge>, Option<String>) {
+    let mut edges = Vec::new();
+    let mut largest_eoa_dest: Option<(u128, String)> = None;
+    let mut total_wei_out: u128 = 0;
+
+    // 1. Outgoing native ETH transfers
+    let tx_url = format!("{bs_base}/addresses/{addr}/transactions?filter=from");
+    if let Ok(resp) = http
+        .get(&tx_url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+    {
+        if let Ok(list) = resp.json::<BsTxList>().await {
+            for item in list.items.iter().take(12) {
+                let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
+                if wei < 5_000_000_000_000_000 {
+                    // ignore tiny <0.005 ETH gas dust
+                    continue;
+                }
+                let Some(to_p) = item.to.as_ref() else { continue };
+                let to_lc = to_p.hash.to_ascii_lowercase();
+                if to_lc.is_empty() || to_lc == addr {
+                    continue;
+                }
+                total_wei_out = total_wei_out.saturating_add(wei);
+                let to_lbl = resolve_party_label(
+                    &to_lc,
+                    to_p.ens_domain_name.as_deref(),
+                    to_p.name.as_deref(),
+                );
+                let is_eoa = !to_p.is_contract.unwrap_or(false) && lookup_entity(&to_lc).is_none();
+                if is_eoa && largest_eoa_dest.as_ref().map(|(v, _)| wei > *v).unwrap_or(true) {
+                    largest_eoa_dest = Some((wei, to_lc.clone()));
+                }
+                if edges.len() < 5 {
+                    edges.push(TraceEdge {
+                        direction: "forward_outflow".to_string(),
+                        hop,
+                        chain,
+                        from: addr.to_string(),
+                        to: to_lc,
+                        from_label: lookup_entity(addr).map(|t| t.label.to_string()),
+                        to_label: to_lbl,
+                        asset: "ETH".to_string(),
+                        amount_display: fmt_eth(wei),
+                        tx_hash: item.hash.clone().unwrap_or_default(),
+                        timestamp: parse_iso_ts(item.timestamp.as_deref()),
+                        note: if is_eoa {
+                            "EOA hop transfer".to_string()
+                        } else {
+                            "Contract/service deposit".to_string()
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Outgoing ERC-20 token transfers
+    let tok_url = format!("{bs_base}/addresses/{addr}/token-transfers?type=ERC-20&filter=from");
+    if let Ok(resp) = http
+        .get(&tok_url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+    {
+        if let Ok(list) = resp.json::<BsTokenTransferList>().await {
+            for tt in list.items.iter().take(6) {
+                let Some(to_p) = tt.to.as_ref() else { continue };
+                let to_lc = to_p.hash.to_ascii_lowercase();
+                if to_lc.is_empty() || to_lc == addr {
+                    continue;
+                }
+                let sym = tt
+                    .token
+                    .as_ref()
+                    .and_then(|m| m.symbol.clone())
+                    .unwrap_or_else(|| "ERC20".to_string());
+                let raw_val = parse_u128_dec(
+                    tt.total
+                        .as_ref()
+                        .and_then(|t| t.value.as_deref())
+                        .unwrap_or("0"),
+                );
+                let dec: u32 = tt
+                    .total
+                    .as_ref()
+                    .and_then(|t| t.decimals.as_deref())
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(18);
+                if raw_val == 0 {
+                    continue;
+                }
+                let to_lbl = resolve_party_label(
+                    &to_lc,
+                    to_p.ens_domain_name.as_deref(),
+                    to_p.name.as_deref(),
+                );
+                let is_eoa = !to_p.is_contract.unwrap_or(false) && lookup_entity(&to_lc).is_none();
+                if is_eoa && largest_eoa_dest.is_none() {
+                    largest_eoa_dest = Some((1, to_lc.clone()));
+                }
+                if edges.len() < 8 {
+                    edges.push(TraceEdge {
+                        direction: "forward_outflow".to_string(),
+                        hop,
+                        chain,
+                        from: addr.to_string(),
+                        to: to_lc,
+                        from_label: lookup_entity(addr).map(|t| t.label.to_string()),
+                        to_label: to_lbl,
+                        asset: sym.clone(),
+                        amount_display: fmt_units(raw_val, dec, &sym),
+                        tx_hash: tt.transaction_hash.clone().unwrap_or_default(),
+                        timestamp: parse_iso_ts(tt.timestamp.as_deref()),
+                        note: "ERC-20 token outflow".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let peel_next = largest_eoa_dest.and_then(|(v, dest)| {
+        if total_wei_out == 0 || v.saturating_mul(100) / total_wei_out >= 50 {
+            Some(dest)
+        } else {
+            None
+        }
+    });
+
+    (edges, peel_next)
+}
+
+async fn fetch_chain_footprint(
+    http: &Client,
+    chain: Chain,
+    addr: &str,
+) -> Option<CrossChainFootprint> {
+    let rpc_url = chain.rpc_url();
+    let batch = json!([
+        { "jsonrpc": "2.0", "id": 0, "method": "eth_getBalance", "params": [addr, "latest"] },
+        { "jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionCount", "params": [addr, "latest"] },
+        { "jsonrpc": "2.0", "id": 2, "method": "eth_getCode", "params": [addr, "latest"] }
+    ]);
+    let resp = http
+        .post(&rpc_url)
+        .timeout(std::time::Duration::from_secs(6))
+        .json(&batch)
+        .send()
+        .await
+        .ok()?;
+    let arr = resp.json::<Vec<Value>>().await.ok()?;
+    let mut bal_wei = 0u128;
+    let mut tx_cnt = 0u64;
+    let mut is_contract = false;
+    for item in arr {
+        let Some(id) = item["id"].as_u64() else { continue };
+        let Some(hex_s) = item["result"].as_str() else { continue };
+        let clean = hex_s.trim_start_matches("0x");
+        match id {
+            0 => bal_wei = u128::from_str_radix(clean, 16).unwrap_or(0),
+            1 => tx_cnt = u64::from_str_radix(clean, 16).unwrap_or(0),
+            2 => is_contract = !clean.is_empty(),
+            _ => {}
+        }
+    }
+    Some(CrossChainFootprint {
+        chain,
+        native_balance: fmt_eth(bal_wei),
+        tx_count: tx_cnt,
+        is_contract,
+    })
+}
+
+fn resolve_party_label(
+    addr: &str,
+    ens_opt: Option<&str>,
+    explorer_name: Option<&str>,
+) -> Option<String> {
+    if let Some(tag) = lookup_entity(addr) {
+        return Some(tag.label.to_string());
+    }
+    if let Some(ens) = ens_opt.filter(|s| !s.trim().is_empty()) {
+        return Some(format!("ENS:{ens}"));
+    }
+    explorer_name
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+}
+
+fn record_funding_pattern(patterns: &mut Vec<String>, cat: EntityCategory, label: &str) {
+    let msg = match cat {
+        EntityCategory::MixerPrivacy => format!("PRE_HACK_GAS_FROM_MIXER ({label})"),
+        EntityCategory::InstantSwap => format!("PRE_HACK_GAS_FROM_INSTANT_SWAP ({label})"),
+        EntityCategory::Bridge => format!("PRE_HACK_GAS_FROM_BRIDGE ({label})"),
+        EntityCategory::Exchange => format!("PRE_HACK_GAS_FROM_CEX ({label})"),
+        _ => return,
+    };
+    push_unique(patterns, msg);
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+pub fn parse_u128_dec(s: &str) -> u128 {
+    s.trim().parse::<u128>().unwrap_or(0)
+}
+
+pub fn fmt_eth(wei: u128) -> String {
+    let whole = wei / 1_000_000_000_000_000_000;
+    let frac = (wei % 1_000_000_000_000_000_000) / 100_000_000_000_000;
+    format!("{whole}.{frac:04} ETH")
+}
+
+pub fn fmt_units(raw: u128, dec: u32, sym: &str) -> String {
+    let scale = 10u128.saturating_pow(dec.min(30));
+    if scale == 0 {
+        return format!("{raw} {sym}");
+    }
+    let whole = raw / scale;
+    let frac = (raw % scale) / (scale / 100).max(1);
+    format!("{whole}.{frac:02} {sym}")
+}
+
+fn parse_iso_ts(opt: Option<&str>) -> u64 {
+    let Some(s) = opt else { return 0 };
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.timestamp().max(0) as u64)
+        .unwrap_or(0)
+}

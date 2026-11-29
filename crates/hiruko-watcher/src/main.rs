@@ -9,14 +9,20 @@ use hiruko_scanner::{run_scope_invariant_scan, ScanOptions};
 use hiruko_scope::sync_immunefi_scope;
 use hiruko_storage::Storage;
 use hiruko_telegram::{format_alert, spawn_command_loop, TelegramClient};
+use hiruko_tracer::{
+    build_tracer_http, format_trace_dossier, spawn_evm_drain_watcher, trace_address,
+};
 use reqwest::Client;
 use solana_watcher::spawn_solana_upgrade_watcher;
 use source_diff::compute_evm_upgrade_diff;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
+
+const DEFAULT_JOURNAL_FILE: &str = "FINDINGS_JOURNAL.md";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -50,7 +56,7 @@ async fn main() -> Result<()> {
             let summary = sync_immunefi_scope(&storage, min_bounty, hydrate).await?;
             let st = storage.stats().await?;
             println!(
-                "Sync complete: {} active programs, {} contracts indexed, {} new proxies identified (total known proxies: {})",
+                "Sync complete (Immunefi + Cantina + Spearbit, deduplicated):\n  - Active programs : {}\n  - Unique contracts: {}\n  - New proxies     : {} (total known proxies: {})",
                 summary.programs_indexed,
                 summary.contracts_indexed,
                 summary.proxies_hydrated,
@@ -59,9 +65,9 @@ async fn main() -> Result<()> {
             for (ch, n) in &st.by_chain {
                 println!("  - {:10}: {} contracts", ch, n);
             }
-            println!("\nTop 8 watched programs by max bounty:");
-            for (proj, slug, max_b, cnt) in storage.top_programs(8).await? {
-                println!("  - {:24} (${:>9}) - {} contracts [{}]", proj, max_b, cnt, slug);
+            println!("\nTop 10 watched programs by max bounty:");
+            for (proj, slug, max_b, cnt) in storage.top_programs(10).await? {
+                println!("  - {:26} (${:>10}) - {} contracts [{}]", proj, max_b, cnt, slug);
             }
             Ok(())
         }
@@ -69,15 +75,21 @@ async fn main() -> Result<()> {
             let opts = parse_scan_args(&args[2..])?;
             let storage = Storage::connect(&db_url).await?;
             let summary = run_scope_invariant_scan(&storage, &opts).await?;
+            let journal_cnt = storage
+                .export_markdown_journal(Path::new(DEFAULT_JOURNAL_FILE))
+                .await
+                .unwrap_or(0);
             println!(
-                "\nPhase 2 Invariant Scan Complete:\n  - Scanned contracts : {}\n  - Unique findings   : {} (CRITICAL={}, HIGH={}, MEDIUM={}, INFO={})\n  - New/escalated     : {}",
+                "\nPhase 2 Invariant Scan Complete:\n  - Scanned contracts : {}\n  - Unique findings   : {} (CRITICAL={}, HIGH={}, MEDIUM={}, INFO={})\n  - New/escalated     : {}\n  - Journal updated   : {} ({} entries, gitignored)",
                 summary.contracts_scanned,
                 summary.total_findings_observed,
                 summary.by_severity.get(&FindingSeverity::Critical).copied().unwrap_or(0),
                 summary.by_severity.get(&FindingSeverity::High).copied().unwrap_or(0),
                 summary.by_severity.get(&FindingSeverity::Medium).copied().unwrap_or(0),
                 summary.by_severity.get(&FindingSeverity::Info).copied().unwrap_or(0),
-                summary.new_or_escalated_alerts.len()
+                summary.new_or_escalated_alerts.len(),
+                DEFAULT_JOURNAL_FILE,
+                journal_cnt
             );
             print_findings_table(&storage, 2, 20).await?;
             Ok(())
@@ -87,6 +99,35 @@ async fn main() -> Result<()> {
             let min_rank = if show_all { 1 } else { 2 };
             let storage = Storage::connect(&db_url).await?;
             print_findings_table(&storage, min_rank, 40).await?;
+            Ok(())
+        }
+        "journal" => {
+            let storage = Storage::connect(&db_url).await?;
+            let n = storage
+                .export_markdown_journal(Path::new(DEFAULT_JOURNAL_FILE))
+                .await?;
+            println!("Exported {} findings to {} (gitignored).", n, DEFAULT_JOURNAL_FILE);
+            Ok(())
+        }
+        "trace" => {
+            if args.len() < 4 {
+                return Err(anyhow!(
+                    "Usage: hiruko trace <ethereum|arbitrum|base|optimism|solana> <address> [--json]"
+                ));
+            }
+            let chain = Chain::from_slug(&args[2])
+                .ok_or_else(|| anyhow!("Unsupported chain: {}", args[2]))?;
+            let target_addr = &args[3];
+            let as_json = args.iter().any(|a| a == "--json");
+            let http = build_tracer_http()?;
+            let rep = trace_address(&http, chain, target_addr).await?;
+            let storage = Storage::connect(&db_url).await?;
+            storage.save_trace_report(chain, &rep).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", format_trace_dossier(&rep));
+            }
             Ok(())
         }
         "diff" => {
@@ -100,7 +141,7 @@ async fn main() -> Result<()> {
             let old_impl = args[3].to_ascii_lowercase();
             let new_impl = args[4].to_ascii_lowercase();
             let http = Client::builder()
-                .user_agent("Mozilla/5.0 HirukoRadar/0.2")
+                .user_agent("Mozilla/5.0 HirukoRadar/0.3")
                 .timeout(Duration::from_secs(20))
                 .build()?;
             let rep = compute_evm_upgrade_diff(&http, chain, Some(&old_impl), &new_impl).await;
@@ -109,7 +150,7 @@ async fn main() -> Result<()> {
         }
         "run" => run_daemon(db_url, min_bounty).await,
         _ => {
-            println!("Hiruko - DeFi Bug-Bounty Radar\n\nCommands:\n  hiruko sync [--no-proxies] [--rehydrate]  Sync Immunefi catalog & multi-standard proxy slots\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant & bytecode scanner\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start real-time upgrade watchers, periodic scanner & Telegram bot");
+            println!("Hiruko - DeFi Bug-Bounty Radar, Invariant Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--no-proxies] [--rehydrate]  Sync Immunefi + Cantina + Spearbit scopes (deduplicated)\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 ZachXBT forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
             Ok(())
         }
     }
@@ -209,17 +250,17 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         spawn_command_loop(client_cmd, storage.clone());
     }
 
-    // Initial Phase 0 sync on boot
+    // Initial Phase 0 sync on boot (Immunefi + Cantina + Spearbit)
     let summary = sync_immunefi_scope(&storage, min_bounty, true).await?;
     for a in summary.alerts {
         let _ = alert_tx.send(a).await;
     }
 
     let initial_map = build_scope_map(&storage).await?;
-    info!(watched_contracts = initial_map.len(), "Loaded in-scope contracts into RAM");
+    info!(watched_contracts = initial_map.len(), "Loaded multi-platform scoped contracts into RAM");
     let scope: ScopeMap = Arc::new(RwLock::new(initial_map));
 
-    // Periodic 6-hour Immunefi scope refresh
+    // Periodic 6-hour multi-platform scope refresh
     {
         let storage_sync = storage.clone();
         let scope_sync = scope.clone();
@@ -238,13 +279,13 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
                             let _ = tx_sync.send(a).await;
                         }
                     }
-                    Err(e) => warn!(error = %e, "Periodic Immunefi sync failed"),
+                    Err(e) => warn!(error = %e, "Periodic multi-platform sync failed"),
                 }
             }
         });
     }
 
-    // Periodic 4-hour Phase 2 invariant sweep (pushes newly discovered HIGH/CRITICAL alerts)
+    // Periodic 4-hour Phase 2 invariant sweep + automatic local journal update
     {
         let storage_scan = storage.clone();
         let tx_scan = alert_tx.clone();
@@ -262,6 +303,9 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
                 };
                 match run_scope_invariant_scan(&storage_scan, &opts).await {
                     Ok(sum) => {
+                        let _ = storage_scan
+                            .export_markdown_journal(Path::new(DEFAULT_JOURNAL_FILE))
+                            .await;
                         for a in sum.new_or_escalated_alerts {
                             let should_push = match &a {
                                 RadarAlert::InvariantTriggered(f) => f.severity.rank() >= 3,
@@ -278,13 +322,14 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         });
     }
 
-    // Phase 1 real-time watchers: 4 EVM networks + Solana BPF Upgradeable Loader
+    // Phase 1 real-time upgrade watchers + Phase 3 real-time anomalous outflow / drain watchers
     for &chain in Chain::evm_chains() {
         spawn_evm_chain_watcher(chain, scope.clone(), storage.clone(), alert_tx.clone());
+        spawn_evm_drain_watcher(chain, scope.clone(), storage.clone(), alert_tx.clone());
     }
     spawn_solana_upgrade_watcher(scope.clone(), storage.clone(), alert_tx.clone());
 
-    info!("Hiruko radar active (Phase 0 + Phase 1 + Phase 2 across Ethereum, Arbitrum, Base, Optimism, Solana). Press Ctrl+C to stop.");
+    info!("Hiruko radar active (Phase 0 + Phase 1 + Phase 2 + Phase 3 across Ethereum, Arbitrum, Base, Optimism, Solana). Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down Hiruko");
     Ok(())

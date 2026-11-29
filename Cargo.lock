@@ -598,8 +598,26 @@ dependencies = [
  "chrono",
  "hiruko-common",
  "hiruko-storage",
+ "hiruko-tracer",
  "reqwest",
  "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hiruko-tracer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hiruko-common",
+ "hiruko-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -616,6 +634,7 @@ dependencies = [
  "hiruko-scope",
  "hiruko-storage",
  "hiruko-telegram",
+ "hiruko-tracer",
  "reqwest",
  "serde",
  "serde_json",

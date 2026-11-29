@@ -112,6 +112,16 @@ impl fmt::Display for Chain {
     }
 }
 
+pub fn bounty_program_url(slug: &str) -> String {
+    if let Some(id) = slug.strip_prefix("cantina:") {
+        format!("https://cantina.xyz/bounties/{id}")
+    } else if let Some(id) = slug.strip_prefix("spearbit:") {
+        format!("https://cantina.xyz/competitions/{id}")
+    } else {
+        format!("https://immunefi.com/bug-bounty/{slug}/")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BountyProgram {
     pub slug: String,
@@ -211,6 +221,76 @@ pub struct InvariantFinding {
     pub evidence_json: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityCategory {
+    Exchange,
+    InstantSwap,
+    MixerPrivacy,
+    Bridge,
+    DefiRouter,
+    KnownIdentity,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceEdge {
+    pub direction: String,
+    pub hop: u32,
+    pub chain: Chain,
+    pub from: String,
+    pub to: String,
+    pub from_label: Option<String>,
+    pub to_label: Option<String>,
+    pub asset: String,
+    pub amount_display: String,
+    pub tx_hash: String,
+    pub timestamp: u64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossChainFootprint {
+    pub chain: Chain,
+    pub native_balance: String,
+    pub tx_count: u64,
+    pub is_contract: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForensicTraceReport {
+    pub subject_address: String,
+    pub primary_chain: Option<Chain>,
+    pub is_contract: bool,
+    pub subject_label: Option<String>,
+    pub ens_name: Option<String>,
+    pub contract_deployer: Option<String>,
+    pub creation_tx: Option<String>,
+    pub origin_gas_funder: Option<String>,
+    pub origin_entity_label: Option<String>,
+    pub sibling_wallets: Vec<String>,
+    pub backward_hops: Vec<TraceEdge>,
+    pub forward_hops: Vec<TraceEdge>,
+    pub detected_patterns: Vec<String>,
+    pub cross_chain_presence: Vec<CrossChainFootprint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainIncident {
+    pub id: String,
+    pub chain: Chain,
+    pub program_slug: String,
+    pub project_name: String,
+    pub max_bounty_usd: i64,
+    pub victim_contract: String,
+    pub suspect_recipient: String,
+    pub token_symbol: String,
+    pub amount_usd: i64,
+    pub tx_hash: String,
+    pub block_num: u64,
+    pub trace: ForensicTraceReport,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RadarAlert {
     NewBountyProgram {
@@ -239,4 +319,5 @@ pub enum RadarAlert {
         diff: DiffReport,
     },
     InvariantTriggered(InvariantFinding),
+    AnomalousDrainDetected(Box<DrainIncident>),
 }

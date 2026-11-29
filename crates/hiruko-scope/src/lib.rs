@@ -1,4 +1,6 @@
-//! Phase 0: Immunefi bounty catalog & in-scope contract indexer + EIP-1967 proxy hydrator.
+//! Phase 0: Immunefi, Cantina & Spearbit bounty catalog indexer + multi-slot proxy hydrator.
+
+pub mod cantina;
 
 use anyhow::{Context, Result};
 use hiruko_common::{BountyProgram, Chain, RadarAlert, ScopedContract};
@@ -186,13 +188,24 @@ pub async fn sync_immunefi_scope(
         }
     }
 
+    // Merge Cantina public bounties & Spearbit/Cantina live competitions without duplicates
+    let (cantina_progs, cantina_contracts) = cantina::merge_cantina_and_spearbit_scopes(
+        &http,
+        min_bounty_usd,
+        &mut programs,
+        &mut contracts_map,
+    )
+    .await;
+
     let contracts: Vec<ScopedContract> = contracts_map.into_values().collect();
     let alerts = storage.upsert_scope_snapshot(&programs, &contracts).await?;
     info!(
         programs = programs.len(),
+        cantina_spearbit_programs = cantina_progs,
         contracts = contracts.len(),
+        cantina_spearbit_unique_contracts = cantina_contracts,
         diff_alerts = alerts.len(),
-        "Immunefi scope persisted to SQLite"
+        "Multi-platform scope (Immunefi + Cantina + Spearbit) persisted to SQLite"
     );
 
     let mut proxies_hydrated = 0usize;

@@ -14,6 +14,7 @@ hiruko-storage = { path = "../hiruko-storage" }
 hiruko-telegram = { path = "../hiruko-telegram" }
 hiruko-scope = { path = "../hiruko-scope" }
 hiruko-scanner = { path = "../hiruko-scanner" }
+hiruko-tracer = { path = "../hiruko-tracer" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

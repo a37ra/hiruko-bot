@@ -5,6 +5,7 @@ members = [
     "crates/hiruko-telegram",
     "crates/hiruko-scope",
     "crates/hiruko-scanner",
+    "crates/hiruko-tracer",
     "crates/hiruko-watcher",
 ]
 resolver = "2"

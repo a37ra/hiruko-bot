@@ -7,5 +7,7 @@
 *.db-wal
 *.pem
 *.key
+FINDINGS_JOURNAL.md
+*_JOURNAL.md
 /logs
 /data

@@ -1,9 +1,11 @@
 use anyhow::Result;
 use hiruko_common::{
-    BountyProgram, Chain, FindingSeverity, InvariantFinding, RadarAlert, ScopedContract,
+    bounty_program_url, BountyProgram, Chain, DrainIncident, FindingSeverity, ForensicTraceReport,
+    InvariantFinding, RadarAlert, ScopedContract,
 };
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::str::FromStr;
 
 #[derive(Clone)]
@@ -19,6 +21,7 @@ pub struct ScopeStats {
     pub recorded_upgrades: i64,
     pub total_findings: i64,
     pub high_crit_findings: i64,
+    pub recorded_incidents: i64,
     pub by_chain: Vec<(String, i64)>,
 }
 
@@ -112,6 +115,44 @@ impl Storage {
                 evidence_json TEXT NOT NULL,
                 first_seen_utc INTEGER NOT NULL,
                 last_seen_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS drain_incidents (
+                id TEXT PRIMARY KEY NOT NULL,
+                chain TEXT NOT NULL,
+                program_slug TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                max_bounty_usd INTEGER NOT NULL,
+                victim_contract TEXT NOT NULL,
+                suspect_recipient TEXT NOT NULL,
+                token_symbol TEXT NOT NULL,
+                amount_usd INTEGER NOT NULL,
+                tx_hash TEXT NOT NULL,
+                block_num INTEGER NOT NULL,
+                trace_json TEXT NOT NULL,
+                detected_at_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS forensic_traces (
+                id TEXT PRIMARY KEY NOT NULL,
+                chain TEXT NOT NULL,
+                subject_address TEXT NOT NULL,
+                origin_funder TEXT,
+                origin_label TEXT,
+                report_json TEXT NOT NULL,
+                traced_at_utc INTEGER NOT NULL
             );
             "#,
         )
@@ -349,6 +390,9 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await?;
+        let recorded_incidents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drain_incidents")
+            .fetch_one(&self.pool)
+            .await?;
         let by_chain = sqlx::query_as::<_, (String, i64)>(
             "SELECT chain, COUNT(*) FROM scoped_contracts GROUP BY chain ORDER BY COUNT(*) DESC",
         )
@@ -361,6 +405,7 @@ impl Storage {
             recorded_upgrades,
             total_findings,
             high_crit_findings,
+            recorded_incidents,
             by_chain,
         })
     }
@@ -477,6 +522,182 @@ impl Storage {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn record_drain_incident(&self, inc: &DrainIncident) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        let trace_json = serde_json::to_string(&inc.trace).unwrap_or_else(|_| "{}".to_string());
+        let res = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO drain_incidents (
+                id, chain, program_slug, project_name, max_bounty_usd,
+                victim_contract, suspect_recipient, token_symbol, amount_usd,
+                tx_hash, block_num, trace_json, detected_at_utc
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "#,
+        )
+        .bind(&inc.id)
+        .bind(inc.chain.as_str())
+        .bind(&inc.program_slug)
+        .bind(&inc.project_name)
+        .bind(inc.max_bounty_usd)
+        .bind(&inc.victim_contract)
+        .bind(&inc.suspect_recipient)
+        .bind(&inc.token_symbol)
+        .bind(inc.amount_usd)
+        .bind(&inc.tx_hash)
+        .bind(inc.block_num as i64)
+        .bind(&trace_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn save_trace_report(&self, chain: Chain, rep: &ForensicTraceReport) -> Result<()> {
+        let id = format!("{}:{}", chain.as_str(), rep.subject_address);
+        let now = chrono::Utc::now().timestamp();
+        let json_str = serde_json::to_string(rep).unwrap_or_else(|_| "{}".to_string());
+        sqlx::query(
+            r#"
+            INSERT INTO forensic_traces (id, chain, subject_address, origin_funder, origin_label, report_json, traced_at_utc)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                origin_funder = excluded.origin_funder,
+                origin_label = excluded.origin_label,
+                report_json = excluded.report_json,
+                traced_at_utc = excluded.traced_at_utc
+            "#,
+        )
+        .bind(&id)
+        .bind(chain.as_str())
+        .bind(&rep.subject_address)
+        .bind(&rep.origin_gas_funder)
+        .bind(&rep.origin_entity_label)
+        .bind(&json_str)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn recent_incidents(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, String, String, i64, String, i64)>> {
+        let rows = sqlx::query_as::<
+            _,
+            (String, String, String, String, String, i64, String, i64),
+        >(
+            r#"
+            SELECT chain, project_name, victim_contract, suspect_recipient, token_symbol, amount_usd, tx_hash, detected_at_utc
+            FROM drain_incidents
+            ORDER BY detected_at_utc DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Writes a local gitignored Markdown triage journal (`FINDINGS_JOURNAL.md`) from SQLite findings & incidents.
+    pub async fn export_markdown_journal(&self, path: &Path) -> Result<usize> {
+        let findings = self.top_findings(1, 500).await?;
+        let incidents = self.recent_incidents(50).await?;
+
+        let mut out = String::new();
+        out.push_str("# Hiruko - Private Whitehat Findings & Forensics Journal\n\n");
+        out.push_str("> PRIVATE LOCAL FILE (gitignored - NEVER commit or publish unpatched findings).\n");
+        out.push_str(&format!(
+            "> Last refreshed: {} UTC\n\n",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+
+        let highs: Vec<&InvariantFinding> = findings
+            .iter()
+            .filter(|f| f.severity.rank() >= 3)
+            .collect();
+        let meds: Vec<&InvariantFinding> = findings
+            .iter()
+            .filter(|f| f.severity.rank() == 2)
+            .collect();
+
+        out.push_str(&format!(
+            "## Summary ({} findings, {} drain incidents)\n\n- **CRITICAL / HIGH**: {}\n- **MEDIUM**: {}\n- **Recorded Drain Incidents**: {}\n\n",
+            findings.len(),
+            incidents.len(),
+            highs.len(),
+            meds.len(),
+            incidents.len()
+        ));
+
+        out.push_str("## 1. High-Priority Triage Queue (HIGH / CRITICAL)\n\n");
+        if highs.is_empty() {
+            out.push_str("_No HIGH/CRITICAL findings recorded yet._\n\n");
+        } else {
+            for (i, f) in highs.iter().enumerate() {
+                out.push_str(&format!(
+                    "### 1.{} [{}] {} ({}) - `{}` (Max Bounty: ${})\n",
+                    i + 1,
+                    f.severity,
+                    f.project_name,
+                    f.chain,
+                    f.check_code,
+                    f.max_bounty_usd
+                ));
+                out.push_str(&format!("- **Program**: {}\n", bounty_program_url(&f.program_slug)));
+                out.push_str(&format!(
+                    "- **In-Scope Address**: [{}]({})\n",
+                    f.scoped_address,
+                    f.chain.explorer_address_url(&f.scoped_address)
+                ));
+                out.push_str(&format!(
+                    "- **Target Address**: [{}]({})\n",
+                    f.target_address,
+                    f.chain.explorer_address_url(&f.target_address)
+                ));
+                out.push_str(&format!("- **Summary**: {}\n", f.summary));
+                out.push_str(&format!("- **Evidence**: `{}`\n\n", f.evidence_json));
+            }
+        }
+
+        out.push_str("## 2. Medium-Severity & Architectural Observations\n\n");
+        out.push_str("| Severity | Project | Chain | Max Bounty | Check Code | Scoped Address | Target Address |\n");
+        out.push_str("|---|---|---|---|---|---|---|\n");
+        for f in &meds {
+            let short_t = if f.target_address.len() > 12 {
+                format!("{}..", &f.target_address[..10])
+            } else {
+                f.target_address.clone()
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | `{}` | ${} | `{}` | `{}` | [{}]({}) |\n",
+                f.severity,
+                f.project_name,
+                f.chain,
+                f.max_bounty_usd,
+                f.check_code,
+                f.scoped_address,
+                short_t,
+                f.chain.explorer_address_url(&f.target_address)
+            ));
+        }
+
+        if !incidents.is_empty() {
+            out.push_str("\n## 3. Anomalous Outflow / Drain Incidents\n\n");
+            for (ch, proj, victim, suspect, sym, usd, tx, _ts) in &incidents {
+                out.push_str(&format!(
+                    "- **{}** (`{}`): ~${} `{}` from `{}` -> suspect `{}` (tx `{}`)\n",
+                    proj, ch, usd, sym, victim, suspect, tx
+                ));
+            }
+        }
+
+        std::fs::write(path, out)?;
+        Ok(findings.len())
     }
 
     pub async fn top_programs(&self, limit: i64) -> Result<Vec<(String, String, i64, i64)>> {

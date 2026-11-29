@@ -1,0 +1,328 @@
+//! Real-time EVM anomalous liquidity outflow / exploit detector.
+//! Subscribes to canonical liquid ERC-20 `Transfer` logs (`WETH`, `USDC`, `USDT`, `WBTC`, `DAI`),
+//! filters `from` against the in-scope contract map in O(1) RAM, verifies suspect recipient profile,
+//! and automatically executes a full ZachXBT forensic trace on confirmed anomalies.
+
+use crate::labels::{lookup_entity};
+use crate::trace_address;
+use hiruko_common::{
+    ws::run_resilient_ws_loop, Chain, DrainIncident, EntityCategory, RadarAlert, ScopedContract,
+};
+use hiruko_storage::Storage;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tracing::info;
+
+pub const TOPIC_ERC20_TRANSFER: &str =
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+pub type SharedScopeMap = Arc<RwLock<HashMap<(Chain, String), ScopedContract>>>;
+
+#[derive(Debug, Clone, Copy)]
+struct WatchedAsset {
+    symbol: &'static str,
+    address: &'static str,
+    decimals: u32,
+    approx_usd_price: u64,
+}
+
+fn chain_liquid_assets(chain: Chain) -> &'static [WatchedAsset] {
+    match chain {
+        Chain::Ethereum => &[
+            WatchedAsset { symbol: "WETH", address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", decimals: 18, approx_usd_price: 2600 },
+            WatchedAsset { symbol: "USDC", address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT", address: "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "DAI",  address: "0x6b175474e89094c44da98b954eedeac495271d0f", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "WBTC", address: "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", decimals: 8, approx_usd_price: 85000 },
+        ],
+        Chain::Arbitrum => &[
+            WatchedAsset { symbol: "WETH", address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", decimals: 18, approx_usd_price: 2600 },
+            WatchedAsset { symbol: "USDC", address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT", address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "WBTC", address: "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f", decimals: 8, approx_usd_price: 85000 },
+        ],
+        Chain::Base => &[
+            WatchedAsset { symbol: "WETH", address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 2600 },
+            WatchedAsset { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6, approx_usd_price: 1 },
+        ],
+        Chain::Optimism => &[
+            WatchedAsset { symbol: "WETH", address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 2600 },
+            WatchedAsset { symbol: "USDC", address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT", address: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", decimals: 6, approx_usd_price: 1 },
+        ],
+        Chain::Solana => &[],
+    }
+}
+
+struct BurstWindow {
+    window_start: Instant,
+    accumulated_usd: u128,
+    alerted: bool,
+}
+
+pub fn spawn_evm_drain_watcher(
+    chain: Chain,
+    scope: SharedScopeMap,
+    storage: Storage,
+    alert_tx: mpsc::Sender<RadarAlert>,
+) {
+    let assets = chain_liquid_assets(chain);
+    if assets.is_empty() {
+        return;
+    }
+    let token_addrs: Vec<&str> = assets.iter().map(|a| a.address).collect();
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "eth_subscribe",
+        "params": [
+            "logs",
+            {
+                "address": token_addrs,
+                "topics": [TOPIC_ERC20_TRANSFER]
+            }
+        ]
+    })
+    .to_string();
+
+    let min_drain_usd: u128 = std::env::var("HIRUKO_DRAIN_MIN_USD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250_000);
+
+    let http = Client::builder()
+        .user_agent("Mozilla/5.0 HirukoTracer/0.3")
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_default();
+
+    let bursts: Arc<Mutex<HashMap<(String, String), BurstWindow>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let ws_url = chain.ws_url();
+    tokio::spawn(async move {
+        let label = format!("evm-drain-watcher-{}", chain.as_str());
+        run_resilient_ws_loop(label, ws_url, vec![sub_req], |txt| {
+            let scope = scope.clone();
+            let storage = storage.clone();
+            let alert_tx = alert_tx.clone();
+            let http = http.clone();
+            let bursts = bursts.clone();
+            async move {
+                handle_transfer_frame(
+                    chain,
+                    &txt,
+                    assets,
+                    min_drain_usd,
+                    &scope,
+                    &bursts,
+                    &storage,
+                    &http,
+                    &alert_tx,
+                )
+                .await;
+            }
+        })
+        .await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_transfer_frame(
+    chain: Chain,
+    txt: &str,
+    assets: &[WatchedAsset],
+    min_drain_usd: u128,
+    scope: &SharedScopeMap,
+    bursts: &Mutex<HashMap<(String, String), BurstWindow>>,
+    storage: &Storage,
+    http: &Client,
+    alert_tx: &mpsc::Sender<RadarAlert>,
+) {
+    let Ok(v) = serde_json::from_str::<Value>(txt) else { return };
+    if v["method"] != "eth_subscription" {
+        return;
+    }
+    let log = &v["params"]["result"];
+    if log["removed"].as_bool().unwrap_or(false) {
+        return;
+    }
+    let Some(token_raw) = log["address"].as_str() else { return };
+    let token_addr = token_raw.to_ascii_lowercase();
+    let Some(asset) = assets.iter().find(|a| a.address == token_addr) else { return };
+
+    let Some(topics) = log["topics"].as_array() else { return };
+    if topics.len() < 3 {
+        return;
+    }
+    let Some(from_addr) = topics[1].as_str().and_then(word_to_addr) else { return };
+    let Some(to_addr) = topics[2].as_str().and_then(word_to_addr) else { return };
+    if from_addr == to_addr || to_addr == "0x0000000000000000000000000000000000000000" {
+        return; // burn or self-transfer
+    }
+
+    // O(1) check: must originate FROM a watched in-scope contract and NOT go to another in-scope contract
+    let victim = {
+        let guard = scope.read().await;
+        if guard.contains_key(&(chain, to_addr.clone())) {
+            return;
+        }
+        let Some(v_c) = guard.get(&(chain, from_addr.clone())).cloned() else {
+            return;
+        };
+        v_c
+    };
+
+    // Suppress whitelisted DeFi routers & major CEX hot wallets receiving routine settlements
+    if let Some(tag) = lookup_entity(&to_addr) {
+        if matches!(tag.category, EntityCategory::DefiRouter | EntityCategory::Exchange) {
+            return;
+        }
+    }
+
+    let raw_amount = parse_hex_u128(log["data"].as_str().unwrap_or("0x0"));
+    let scale = 10u128.saturating_pow(asset.decimals);
+    let usd_est = raw_amount
+        .saturating_mul(asset.approx_usd_price as u128)
+        / scale.max(1);
+    if usd_est < 25_000 {
+        return;
+    }
+
+    let total_burst_usd = {
+        let mut map = bursts.lock().await;
+        let entry = map
+            .entry((from_addr.clone(), to_addr.clone()))
+            .or_insert(BurstWindow {
+                window_start: Instant::now(),
+                accumulated_usd: 0,
+                alerted: false,
+            });
+        if entry.window_start.elapsed() > Duration::from_secs(60) {
+            entry.window_start = Instant::now();
+            entry.accumulated_usd = 0;
+            entry.alerted = false;
+        }
+        entry.accumulated_usd = entry.accumulated_usd.saturating_add(usd_est);
+        if entry.alerted || entry.accumulated_usd < min_drain_usd {
+            return;
+        }
+        entry.alerted = true;
+        entry.accumulated_usd
+    };
+
+    // Suspect profile filter: flag ONLY if recipient is a fresh EOA (nonce <= 30) OR an unverified contract!
+    if !is_suspicious_recipient(http, chain, &to_addr).await {
+        return;
+    }
+
+    let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
+    let block_num = log["blockNumber"]
+        .as_str()
+        .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
+
+    info!(
+        chain = %chain,
+        project = %victim.project_name,
+        victim = %from_addr,
+        suspect = %to_addr,
+        token = asset.symbol,
+        usd = total_burst_usd,
+        tx = %tx_hash,
+        "ANOMALOUS OUTFLOW DETECTED - LAUNCHING ZACHXBT FORENSIC TRACE"
+    );
+
+    let trace = trace_address(http, chain, &to_addr)
+        .await
+        .unwrap_or_default();
+    let _ = storage.save_trace_report(chain, &trace).await;
+
+    let incident = DrainIncident {
+        id: format!("{}:{}:{}:{}", chain.as_str(), tx_hash, from_addr, asset.symbol),
+        chain,
+        program_slug: victim.program_slug,
+        project_name: victim.project_name,
+        max_bounty_usd: victim.max_bounty_usd,
+        victim_contract: from_addr,
+        suspect_recipient: to_addr,
+        token_symbol: asset.symbol.to_string(),
+        amount_usd: total_burst_usd.min(i64::MAX as u128) as i64,
+        tx_hash,
+        block_num,
+        trace,
+    };
+
+    if storage.record_drain_incident(&incident).await.unwrap_or(false) {
+        let _ = alert_tx
+            .send(RadarAlert::AnomalousDrainDetected(Box::new(incident)))
+            .await;
+    }
+}
+
+async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> bool {
+    let rpc_url = chain.rpc_url();
+    let batch = json!([
+        { "jsonrpc": "2.0", "id": 0, "method": "eth_getCode", "params": [addr, "latest"] },
+        { "jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionCount", "params": [addr, "latest"] }
+    ]);
+    let Ok(resp) = http.post(&rpc_url).json(&batch).send().await else {
+        return false;
+    };
+    let Ok(arr) = resp.json::<Vec<Value>>().await else {
+        return false;
+    };
+    let mut is_contract = false;
+    let mut nonce = 0u64;
+    for item in arr {
+        let Some(id) = item["id"].as_u64() else { continue };
+        let Some(res) = item["result"].as_str() else { continue };
+        let clean = res.trim_start_matches("0x");
+        match id {
+            0 => is_contract = !clean.is_empty(),
+            1 => nonce = u64::from_str_radix(clean, 16).unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    if !is_contract {
+        // Fresh EOA receiving $250k+ directly from a protocol vault
+        return nonce <= 30;
+    }
+
+    // Contract recipient: check Sourcify v2 - verified protocol contracts are normal integrations, unverified contracts are classic exploiters!
+    if let Some(cid) = chain.evm_chain_id() {
+        let url = format!("https://sourcify.dev/server/v2/contract/{cid}/{addr}");
+        if let Ok(r) = http.get(&url).send().await {
+            if r.status().is_success() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn word_to_addr(word: &str) -> Option<String> {
+    let clean = word.trim().strip_prefix("0x").unwrap_or(word.trim());
+    if clean.len() != 64 {
+        return None;
+    }
+    Some(format!("0x{}", clean[24..64].to_ascii_lowercase()))
+}
+
+fn parse_hex_u128(hex_s: &str) -> u128 {
+    let clean = hex_s.trim().strip_prefix("0x").unwrap_or(hex_s.trim());
+    if clean.is_empty() {
+        return 0;
+    }
+    let slice = if clean.len() > 32 {
+        return u128::MAX;
+    } else {
+        clean
+    };
+    u128::from_str_radix(slice, 16).unwrap_or(0)
+}
