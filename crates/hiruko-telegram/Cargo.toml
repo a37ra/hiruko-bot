@@ -1,0 +1,15 @@
+[package]
+name = "hiruko-telegram"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+hiruko-common = { path = "../hiruko-common" }
+hiruko-storage = { path = "../hiruko-storage" }
+tokio = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }

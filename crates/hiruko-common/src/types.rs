@@ -1,0 +1,171 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chain {
+    Ethereum,
+    Arbitrum,
+    Base,
+    Optimism,
+    Solana,
+}
+
+impl Chain {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Chain::Ethereum => "ethereum",
+            Chain::Arbitrum => "arbitrum",
+            Chain::Base => "base",
+            Chain::Optimism => "optimism",
+            Chain::Solana => "solana",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ethereum" | "eth" | "mainnet" => Some(Chain::Ethereum),
+            "arbitrum" | "arb" => Some(Chain::Arbitrum),
+            "base" => Some(Chain::Base),
+            "optimism" | "op" | "opt" => Some(Chain::Optimism),
+            "solana" | "sol" => Some(Chain::Solana),
+            _ => None,
+        }
+    }
+
+    pub fn evm_chain_id(&self) -> Option<u64> {
+        match self {
+            Chain::Ethereum => Some(1),
+            Chain::Arbitrum => Some(42161),
+            Chain::Base => Some(8453),
+            Chain::Optimism => Some(10),
+            Chain::Solana => None,
+        }
+    }
+
+    pub fn evm_chains() -> &'static [Chain] {
+        &[Chain::Ethereum, Chain::Arbitrum, Chain::Base, Chain::Optimism]
+    }
+
+    pub fn rpc_url(&self) -> String {
+        let (env_key, default_url) = match self {
+            Chain::Ethereum => ("ETH_RPC_URL", "https://ethereum-rpc.publicnode.com"),
+            Chain::Arbitrum => ("ARB_RPC_URL", "https://arbitrum-one-rpc.publicnode.com"),
+            Chain::Base => ("BASE_RPC_URL", "https://base-rpc.publicnode.com"),
+            Chain::Optimism => ("OPT_RPC_URL", "https://optimism-rpc.publicnode.com"),
+            Chain::Solana => ("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"),
+        };
+        std::env::var(env_key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_url.to_string())
+    }
+
+    pub fn ws_url(&self) -> String {
+        let (env_key, default_url) = match self {
+            Chain::Ethereum => ("ETH_WS_URL", "wss://ethereum-rpc.publicnode.com"),
+            Chain::Arbitrum => ("ARB_WS_URL", "wss://arbitrum-one-rpc.publicnode.com"),
+            Chain::Base => ("BASE_WS_URL", "wss://base-rpc.publicnode.com"),
+            Chain::Optimism => ("OPT_WS_URL", "wss://optimism-rpc.publicnode.com"),
+            Chain::Solana => ("SOLANA_WS_URL", "wss://api.mainnet-beta.solana.com"),
+        };
+        std::env::var(env_key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_url.to_string())
+    }
+
+    pub fn explorer_address_url(&self, addr: &str) -> String {
+        match self {
+            Chain::Ethereum => format!("https://etherscan.io/address/{addr}"),
+            Chain::Arbitrum => format!("https://arbiscan.io/address/{addr}"),
+            Chain::Base => format!("https://basescan.org/address/{addr}"),
+            Chain::Optimism => format!("https://optimistic.etherscan.io/address/{addr}"),
+            Chain::Solana => format!("https://solscan.io/account/{addr}"),
+        }
+    }
+
+    pub fn explorer_tx_url(&self, tx_hash: &str) -> String {
+        match self {
+            Chain::Ethereum => format!("https://etherscan.io/tx/{tx_hash}"),
+            Chain::Arbitrum => format!("https://arbiscan.io/tx/{tx_hash}"),
+            Chain::Base => format!("https://basescan.org/tx/{tx_hash}"),
+            Chain::Optimism => format!("https://optimistic.etherscan.io/tx/{tx_hash}"),
+            Chain::Solana => format!("https://solscan.io/tx/{tx_hash}"),
+        }
+    }
+}
+
+impl fmt::Display for Chain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BountyProgram {
+    pub slug: String,
+    pub project: String,
+    pub max_bounty_usd: i64,
+    pub kyc_required: bool,
+    pub ecosystems: String,
+    pub updated_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedContract {
+    pub chain: Chain,
+    /// Lowercase `0x...` for EVM chains, exact base58 for Solana.
+    pub address: String,
+    pub program_slug: String,
+    pub project_name: String,
+    pub max_bounty_usd: i64,
+    pub description: String,
+    pub source_url: String,
+    pub proxy_impl: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub verified_old: bool,
+    pub verified_new: bool,
+    pub contract_name: Option<String>,
+    pub files_changed: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub added_functions: Vec<String>,
+    pub added_selectors: Vec<String>,
+    pub removed_selectors: Vec<String>,
+    pub old_code_bytes: usize,
+    pub new_code_bytes: usize,
+    pub preview_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RadarAlert {
+    NewBountyProgram {
+        slug: String,
+        project: String,
+        max_bounty_usd: i64,
+        contracts_count: usize,
+    },
+    NewScopedContracts {
+        slug: String,
+        project: String,
+        max_bounty_usd: i64,
+        contracts: Vec<(Chain, String)>,
+    },
+    ContractUpgraded {
+        chain: Chain,
+        project: String,
+        program_slug: String,
+        max_bounty_usd: i64,
+        proxy_address: String,
+        event_kind: String,
+        old_impl: Option<String>,
+        new_impl: String,
+        tx_hash: String,
+        block_or_slot: u64,
+        diff: DiffReport,
+    },
+}

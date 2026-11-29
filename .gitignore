@@ -1,0 +1,11 @@
+/target
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+/logs
+/data

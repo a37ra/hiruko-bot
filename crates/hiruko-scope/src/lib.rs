@@ -1,0 +1,408 @@
+//! Phase 0: Immunefi bounty catalog & in-scope contract indexer + EIP-1967 proxy hydrator.
+
+use anyhow::{Context, Result};
+use hiruko_common::{BountyProgram, Chain, RadarAlert, ScopedContract};
+use hiruko_storage::Storage;
+use reqwest::Client;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::time::Duration;
+use tracing::{info, warn};
+
+pub const IMMUNEFI_API_URL: &str = "https://immunefi.com/public-api/bounties.json";
+/// EIP-1967 logic implementation storage slot: `bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)`
+pub const EIP1967_IMPL_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+
+#[derive(Debug, Deserialize)]
+struct RawProgram {
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    project: String,
+    #[serde(rename = "maxBounty", default)]
+    max_bounty: serde_json::Value,
+    #[serde(rename = "isPaused", default)]
+    is_paused: bool,
+    #[serde(rename = "inviteOnly", default)]
+    invite_only: bool,
+    #[serde(default)]
+    kyc: Option<bool>,
+    #[serde(default)]
+    ecosystem: Option<Vec<String>>,
+    #[serde(rename = "updatedDate", default)]
+    updated_date: Option<String>,
+    #[serde(default)]
+    assets: Option<Vec<RawAsset>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAsset {
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "type", default)]
+    asset_type: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Curated mainnet Program IDs for major Solana protocols whose Immunefi entries point to GitHub source files.
+const KNOWN_SOLANA_PROGRAM_IDS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "raydium",
+        &[
+            ("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8", "Raydium Liquidity Pool V4"),
+            ("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", "Raydium Concentrated Liquidity (CLMM)"),
+            ("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", "Raydium Standard AMM (CPMM)"),
+        ],
+    ),
+    (
+        "orca",
+        &[("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc", "Orca Whirlpools")],
+    ),
+    (
+        "wormhole",
+        &[("worm2ZoG2kUd4vFXhvjh93UUH596ayRfgQ2MgjNMTth", "Wormhole Core Bridge")],
+    ),
+    (
+        "kamino",
+        &[("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD", "Kamino Lend (klend)")],
+    ),
+    (
+        "drift",
+        &[("dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH", "Drift Protocol v2")],
+    ),
+];
+
+pub struct ScopeSyncSummary {
+    pub programs_indexed: usize,
+    pub contracts_indexed: usize,
+    pub proxies_hydrated: usize,
+    pub alerts: Vec<RadarAlert>,
+}
+
+pub async fn sync_immunefi_scope(
+    storage: &Storage,
+    min_bounty_usd: i64,
+    hydrate_proxies: bool,
+) -> Result<ScopeSyncSummary> {
+    let api_url = std::env::var("IMMUNEFI_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| IMMUNEFI_API_URL.to_string());
+
+    let http = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) HirukoRadar/0.1")
+        .timeout(Duration::from_secs(25))
+        .build()?;
+
+    info!(url = %api_url, min_bounty_usd, "Fetching Immunefi bug bounty catalog");
+    let raw_list: Vec<RawProgram> = http
+        .get(&api_url)
+        .send()
+        .await
+        .context("Immunefi HTTP request failed")?
+        .error_for_status()
+        .context("Immunefi HTTP non-200 status")?
+        .json()
+        .await
+        .context("Failed to deserialize Immunefi JSON")?;
+
+    let mut programs = Vec::new();
+    let mut contracts_map: HashMap<(Chain, String), ScopedContract> = HashMap::new();
+
+    for rp in raw_list {
+        if rp.is_paused || rp.invite_only || rp.slug.trim().is_empty() {
+            continue;
+        }
+        let max_bounty = match &rp.max_bounty {
+            serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+            serde_json::Value::String(s) => s.parse::<i64>().unwrap_or(0),
+            _ => 0,
+        };
+        if max_bounty < min_bounty_usd {
+            continue;
+        }
+
+        let ecosystems = rp.ecosystem.unwrap_or_default().join(",");
+        programs.push(BountyProgram {
+            slug: rp.slug.clone(),
+            project: rp.project.clone(),
+            max_bounty_usd: max_bounty,
+            kyc_required: rp.kyc.unwrap_or(false),
+            ecosystems,
+            updated_date: rp.updated_date.unwrap_or_default(),
+        });
+
+        if let Some(assets) = rp.assets {
+            for a in assets {
+                if a.asset_type != "smart_contract" && a.asset_type != "blockchain_dlt" {
+                    continue;
+                }
+                if let Some((chain, addr)) = extract_chain_and_address(&a.url) {
+                    contracts_map
+                        .entry((chain, addr.clone()))
+                        .or_insert_with(|| ScopedContract {
+                            chain,
+                            address: addr,
+                            program_slug: rp.slug.clone(),
+                            project_name: rp.project.clone(),
+                            max_bounty_usd: max_bounty,
+                            description: a.description.unwrap_or_default(),
+                            source_url: a.url,
+                            proxy_impl: None,
+                        });
+                }
+            }
+        }
+
+        let slug_lc = rp.slug.to_ascii_lowercase();
+        for &(known_slug, progs) in KNOWN_SOLANA_PROGRAM_IDS {
+            if slug_lc == known_slug || slug_lc.starts_with(&format!("{known_slug}-")) {
+                for &(pid, desc) in progs {
+                    contracts_map
+                        .entry((Chain::Solana, pid.to_string()))
+                        .or_insert_with(|| ScopedContract {
+                            chain: Chain::Solana,
+                            address: pid.to_string(),
+                            program_slug: rp.slug.clone(),
+                            project_name: rp.project.clone(),
+                            max_bounty_usd: max_bounty,
+                            description: desc.to_string(),
+                            source_url: format!("https://solscan.io/account/{pid}"),
+                            proxy_impl: None,
+                        });
+                }
+            }
+        }
+    }
+
+    let contracts: Vec<ScopedContract> = contracts_map.into_values().collect();
+    let alerts = storage.upsert_scope_snapshot(&programs, &contracts).await?;
+    info!(
+        programs = programs.len(),
+        contracts = contracts.len(),
+        diff_alerts = alerts.len(),
+        "Immunefi scope persisted to SQLite"
+    );
+
+    let mut proxies_hydrated = 0usize;
+    if hydrate_proxies {
+        proxies_hydrated = hydrate_evm_proxies(&http, storage).await.unwrap_or_else(|e| {
+            warn!(error = %e, "Proxy hydration partially failed");
+            0
+        });
+    }
+
+    Ok(ScopeSyncSummary {
+        programs_indexed: programs.len(),
+        contracts_indexed: contracts.len(),
+        proxies_hydrated,
+        alerts,
+    })
+}
+
+/// Reads EIP-1967 implementation slots in JSON-RPC batches for scoped EVM contracts missing `proxy_impl`.
+pub async fn hydrate_evm_proxies(http: &Client, storage: &Storage) -> Result<usize> {
+    let all = storage.load_scoped_contracts().await?;
+    let mut by_chain: HashMap<Chain, Vec<String>> = HashMap::new();
+    for c in all {
+        if c.chain.evm_chain_id().is_some() && c.proxy_impl.is_none() {
+            by_chain.entry(c.chain).or_default().push(c.address);
+        }
+    }
+
+    let max_per_chain: usize = std::env::var("HIRUKO_PROXY_HYDRATE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
+
+    let mut found = 0usize;
+    for (chain, addrs) in by_chain {
+        let rpc_url = chain.rpc_url();
+        for chunk in addrs.into_iter().take(max_per_chain).collect::<Vec<_>>().chunks(40) {
+            let batch: Vec<serde_json::Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, addr)| {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": i,
+                        "method": "eth_getStorageAt",
+                        "params": [addr, EIP1967_IMPL_SLOT, "latest"]
+                    })
+                })
+                .collect();
+
+            let Ok(resp) = http.post(&rpc_url).json(&batch).send().await else {
+                break;
+            };
+            let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+                break;
+            };
+            for item in items {
+                let Some(idx) = item["id"].as_u64().map(|v| v as usize) else { continue };
+                let Some(proxy_addr) = chunk.get(idx) else { continue };
+                let Some(hex_val) = item["result"].as_str() else { continue };
+                if let Some(impl_addr) = parse_address_from_word(hex_val) {
+                    let _ = storage.update_proxy_impl(chain, proxy_addr, &impl_addr).await;
+                    found += 1;
+                } else {
+                    // Mark non-proxy with empty string so we do not re-query every sync
+                    let _ = storage.update_proxy_impl(chain, proxy_addr, "").await;
+                }
+            }
+        }
+    }
+    info!(found, "EIP-1967 proxy baseline check completed");
+    Ok(found)
+}
+
+pub fn parse_address_from_word(word_hex: &str) -> Option<String> {
+    let clean = word_hex.trim().strip_prefix("0x").unwrap_or(word_hex.trim());
+    if clean.len() != 64 {
+        return None;
+    }
+    let addr_part = &clean[24..64];
+    if addr_part.chars().all(|c| c == '0') || !addr_part.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("0x{}", addr_part.to_ascii_lowercase()))
+}
+
+pub fn extract_chain_and_address(url: &str) -> Option<(Chain, String)> {
+    let u = url.trim();
+    let u_lc = u.to_ascii_lowercase();
+    if u_lc.contains("sepolia")
+        || u_lc.contains("goerli")
+        || u_lc.contains("testnet")
+        || u_lc.contains("devnet")
+        || u_lc.contains("holesky")
+    {
+        return None;
+    }
+
+    let host_start = u_lc.find("://").map(|i| i + 3)?;
+    let rest_lc = &u_lc[host_start..];
+    let rest_orig = &u[host_start..];
+    let slash = rest_lc.find('/')?;
+    let host = &rest_lc[..slash];
+    let path_orig = &rest_orig[slash..];
+
+    let chain = if host == "etherscan.io" || host == "www.etherscan.io" {
+        Chain::Ethereum
+    } else if host == "arbiscan.io" || host == "www.arbiscan.io" {
+        Chain::Arbitrum
+    } else if host == "basescan.org" || host == "www.basescan.org" {
+        Chain::Base
+    } else if host == "optimistic.etherscan.io" {
+        Chain::Optimism
+    } else if host == "solscan.io"
+        || host == "www.solscan.io"
+        || host == "explorer.solana.com"
+        || host == "solana.fm"
+    {
+        Chain::Solana
+    } else {
+        return None;
+    };
+
+    if chain == Chain::Solana {
+        for seg in path_orig.split(&['/', '?', '#', '&'][..]) {
+            if (32..=44).contains(&seg.len())
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() && c != '0' && c != 'O' && c != 'I' && c != 'l')
+                && !seg.eq_ignore_ascii_case("verified-build")
+            {
+                return Some((Chain::Solana, seg.to_string()));
+            }
+        }
+        None
+    } else {
+        let bytes = path_orig.as_bytes();
+        if bytes.len() < 42 {
+            return None;
+        }
+        for i in 0..=(bytes.len() - 42) {
+            if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                let cand = &path_orig[i..i + 42];
+                if cand[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+                    let after_ok = i + 42 == bytes.len() || !bytes[i + 42].is_ascii_hexdigit();
+                    if after_ok {
+                        return Some((chain, cand.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_evm_and_solana_explorer_urls() {
+        assert_eq!(
+            extract_chain_and_address(
+                "https://etherscan.io/address/0xbEb5Fc579115071764c7423A4f12eDde41f106Ed#code"
+            ),
+            Some((
+                Chain::Ethereum,
+                "0xbeb5fc579115071764c7423a4f12edde41f106ed".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_chain_and_address(
+                "https://arbiscan.io/address/0x489ee077994B6658eAfA855C308275EAd8097C4A"
+            ),
+            Some((
+                Chain::Arbitrum,
+                "0x489ee077994b6658eafa855c308275ead8097c4a".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_chain_and_address(
+                "https://basescan.org/token/0x060cb087a9730E13aa191f31A6d86bFF8DfcdCC0"
+            ),
+            Some((
+                Chain::Base,
+                "0x060cb087a9730e13aa191f31a6d86bff8dfcdcc0".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_chain_and_address(
+                "https://solscan.io/account/whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"
+            ),
+            Some((
+                Chain::Solana,
+                "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc".to_string()
+            ))
+        );
+        // Rejects devnet/sepolia
+        assert!(extract_chain_and_address(
+            "https://explorer.solana.com/address/6EZAJVrNQdnBJU6ULxXSDaEoK6fN7C3iXTCkZKRWDdGM?cluster=devnet"
+        )
+        .is_none());
+        assert!(extract_chain_and_address(
+            "https://sepolia.etherscan.io/address/0xbEb5Fc579115071764c7423A4f12eDde41f106Ed"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parses_eip1967_word() {
+        assert_eq!(
+            parse_address_from_word(
+                "0x000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7"
+            ),
+            Some("0xdac17f958d2ee523a2206206994597c13d831ec7".to_string())
+        );
+        assert!(parse_address_from_word(
+            "0x0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_none());
+    }
+}

@@ -1,0 +1,365 @@
+use anyhow::Result;
+use hiruko_common::{BountyProgram, Chain, RadarAlert, ScopedContract};
+use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+#[derive(Clone)]
+pub struct Storage {
+    pool: SqlitePool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopeStats {
+    pub total_programs: i64,
+    pub total_contracts: i64,
+    pub known_proxies: i64,
+    pub recorded_upgrades: i64,
+    pub by_chain: Vec<(String, i64)>,
+}
+
+impl Storage {
+    pub async fn connect(db_url: &str) -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str(db_url)?
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePool::connect_with(opts).await?;
+        let s = Self { pool };
+        s.init_schema().await?;
+        Ok(s)
+    }
+
+    async fn init_schema(&self) -> Result<()> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS bounty_programs (
+                slug TEXT PRIMARY KEY NOT NULL,
+                project TEXT NOT NULL,
+                max_bounty_usd INTEGER NOT NULL,
+                kyc_required INTEGER NOT NULL DEFAULT 0,
+                ecosystems TEXT NOT NULL DEFAULT '',
+                updated_date TEXT NOT NULL DEFAULT '',
+                first_seen_utc INTEGER NOT NULL,
+                last_seen_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scoped_contracts (
+                chain TEXT NOT NULL,
+                address TEXT NOT NULL,
+                program_slug TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                max_bounty_usd INTEGER NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                proxy_impl TEXT,
+                first_seen_utc INTEGER NOT NULL,
+                last_seen_utc INTEGER NOT NULL,
+                PRIMARY KEY (chain, address)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS upgrade_events (
+                id TEXT PRIMARY KEY NOT NULL,
+                chain TEXT NOT NULL,
+                proxy_address TEXT NOT NULL,
+                program_slug TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                max_bounty_usd INTEGER NOT NULL,
+                event_kind TEXT NOT NULL,
+                old_impl TEXT,
+                new_impl TEXT NOT NULL,
+                tx_hash TEXT NOT NULL,
+                block_or_slot INTEGER NOT NULL,
+                diff_json TEXT NOT NULL,
+                detected_at_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Saves a fresh Immunefi snapshot and returns diff alerts (only if DB already had a baseline).
+    pub async fn upsert_scope_snapshot(
+        &self,
+        programs: &[BountyProgram],
+        contracts: &[ScopedContract],
+    ) -> Result<Vec<RadarAlert>> {
+        let now = chrono::Utc::now().timestamp();
+        let existing_progs: HashSet<String> =
+            sqlx::query_scalar("SELECT slug FROM bounty_programs")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .collect();
+        let existing_contracts: HashSet<(String, String)> =
+            sqlx::query_as::<_, (String, String)>("SELECT chain, address FROM scoped_contracts")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .collect();
+
+        let is_bootstrap = existing_progs.is_empty();
+        let mut alerts = Vec::new();
+
+        let mut tx = self.pool.begin().await?;
+        for p in programs {
+            sqlx::query(
+                r#"
+                INSERT INTO bounty_programs (slug, project, max_bounty_usd, kyc_required, ecosystems, updated_date, first_seen_utc, last_seen_utc)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                ON CONFLICT(slug) DO UPDATE SET
+                    project = excluded.project,
+                    max_bounty_usd = excluded.max_bounty_usd,
+                    kyc_required = excluded.kyc_required,
+                    ecosystems = excluded.ecosystems,
+                    updated_date = excluded.updated_date,
+                    last_seen_utc = excluded.last_seen_utc
+                "#,
+            )
+            .bind(&p.slug)
+            .bind(&p.project)
+            .bind(p.max_bounty_usd)
+            .bind(if p.kyc_required { 1i64 } else { 0i64 })
+            .bind(&p.ecosystems)
+            .bind(&p.updated_date)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let mut new_by_prog: HashMap<String, Vec<(Chain, String)>> = HashMap::new();
+        for c in contracts {
+            let key = (c.chain.as_str().to_string(), c.address.clone());
+            if !is_bootstrap && !existing_contracts.contains(&key) {
+                new_by_prog
+                    .entry(c.program_slug.clone())
+                    .or_default()
+                    .push((c.chain, c.address.clone()));
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO scoped_contracts (chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl, first_seen_utc, last_seen_utc)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                ON CONFLICT(chain, address) DO UPDATE SET
+                    program_slug = excluded.program_slug,
+                    project_name = excluded.project_name,
+                    max_bounty_usd = excluded.max_bounty_usd,
+                    description = excluded.description,
+                    source_url = excluded.source_url,
+                    last_seen_utc = excluded.last_seen_utc
+                "#,
+            )
+            .bind(c.chain.as_str())
+            .bind(&c.address)
+            .bind(&c.program_slug)
+            .bind(&c.project_name)
+            .bind(c.max_bounty_usd)
+            .bind(&c.description)
+            .bind(&c.source_url)
+            .bind(&c.proxy_impl)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        if !is_bootstrap {
+            for p in programs {
+                if !existing_progs.contains(&p.slug) {
+                    let cnt = new_by_prog.remove(&p.slug).map(|v| v.len()).unwrap_or(0);
+                    alerts.push(RadarAlert::NewBountyProgram {
+                        slug: p.slug.clone(),
+                        project: p.project.clone(),
+                        max_bounty_usd: p.max_bounty_usd,
+                        contracts_count: cnt,
+                    });
+                }
+            }
+            let prog_map: HashMap<&str, &BountyProgram> =
+                programs.iter().map(|p| (p.slug.as_str(), p)).collect();
+            for (slug, list) in new_by_prog {
+                if let Some(p) = prog_map.get(slug.as_str()) {
+                    alerts.push(RadarAlert::NewScopedContracts {
+                        slug,
+                        project: p.project.clone(),
+                        max_bounty_usd: p.max_bounty_usd,
+                        contracts: list,
+                    });
+                }
+            }
+        }
+
+        Ok(alerts)
+    }
+
+    pub async fn load_scoped_contracts(&self) -> Result<Vec<ScopedContract>> {
+        let rows = sqlx::query_as::<
+            _,
+            (String, String, String, String, i64, String, String, Option<String>),
+        >(
+            r#"
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, description, source_url, proxy_impl
+            FROM scoped_contracts
+            ORDER BY max_bounty_usd DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (ch, addr, slug, proj, max_b, desc, url, impl_addr) in rows {
+            if let Some(chain) = Chain::from_slug(&ch) {
+                out.push(ScopedContract {
+                    chain,
+                    address: addr,
+                    program_slug: slug,
+                    project_name: proj,
+                    max_bounty_usd: max_b,
+                    description: desc,
+                    source_url: url,
+                    proxy_impl: impl_addr,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn update_proxy_impl(
+        &self,
+        chain: Chain,
+        address: &str,
+        impl_addr: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE scoped_contracts SET proxy_impl = ?1 WHERE chain = ?2 AND address = ?3",
+        )
+        .bind(impl_addr)
+        .bind(chain.as_str())
+        .bind(address)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records an upgrade event; returns `true` if inserted (not seen before).
+    pub async fn record_upgrade_event(
+        &self,
+        chain: Chain,
+        proxy_address: &str,
+        program_slug: &str,
+        project_name: &str,
+        max_bounty_usd: i64,
+        event_kind: &str,
+        old_impl: Option<&str>,
+        new_impl: &str,
+        tx_hash: &str,
+        block_or_slot: u64,
+        diff_json: &str,
+    ) -> Result<bool> {
+        let id = format!("{}:{}:{}:{}", chain.as_str(), tx_hash, proxy_address, event_kind);
+        let now = chrono::Utc::now().timestamp();
+        let res = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO upgrade_events
+            (id, chain, proxy_address, program_slug, project_name, max_bounty_usd, event_kind, old_impl, new_impl, tx_hash, block_or_slot, diff_json, detected_at_utc)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "#,
+        )
+        .bind(&id)
+        .bind(chain.as_str())
+        .bind(proxy_address)
+        .bind(program_slug)
+        .bind(project_name)
+        .bind(max_bounty_usd)
+        .bind(event_kind)
+        .bind(old_impl)
+        .bind(new_impl)
+        .bind(tx_hash)
+        .bind(block_or_slot as i64)
+        .bind(diff_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn stats(&self) -> Result<ScopeStats> {
+        let total_programs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bounty_programs")
+            .fetch_one(&self.pool)
+            .await?;
+        let total_contracts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scoped_contracts")
+            .fetch_one(&self.pool)
+            .await?;
+        let known_proxies: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scoped_contracts WHERE proxy_impl IS NOT NULL AND proxy_impl != ''",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let recorded_upgrades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upgrade_events")
+            .fetch_one(&self.pool)
+            .await?;
+        let by_chain = sqlx::query_as::<_, (String, i64)>(
+            "SELECT chain, COUNT(*) FROM scoped_contracts GROUP BY chain ORDER BY COUNT(*) DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ScopeStats {
+            total_programs,
+            total_contracts,
+            known_proxies,
+            recorded_upgrades,
+            by_chain,
+        })
+    }
+
+    pub async fn top_programs(&self, limit: i64) -> Result<Vec<(String, String, i64, i64)>> {
+        let rows = sqlx::query_as::<_, (String, String, i64, i64)>(
+            r#"
+            SELECT p.project, p.slug, p.max_bounty_usd, COUNT(c.address)
+            FROM bounty_programs p
+            LEFT JOIN scoped_contracts c ON c.program_slug = p.slug
+            GROUP BY p.slug
+            HAVING COUNT(c.address) > 0
+            ORDER BY p.max_bounty_usd DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn recent_upgrades(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, String, String, i64)>> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
+            r#"
+            SELECT chain, project_name, proxy_address, new_impl, tx_hash, detected_at_utc
+            FROM upgrade_events
+            ORDER BY detected_at_utc DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+}
