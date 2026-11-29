@@ -92,7 +92,7 @@ pub fn spawn_evm_drain_watcher(
     let min_drain_usd: u128 = std::env::var("HIRUKO_DRAIN_MIN_USD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(250_000);
+        .unwrap_or(1_000_000);
 
     let http = Client::builder()
         .user_agent("Mozilla/5.0 HirukoTracer/0.3")
@@ -215,16 +215,24 @@ async fn handle_transfer_frame(
         entry.accumulated_usd
     };
 
-    // Suspect profile filter: flag ONLY if recipient is a fresh EOA (nonce <= 30) OR an unverified contract!
-    if !is_suspicious_recipient(http, chain, &to_addr).await {
-        return;
-    }
-
     let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
     let block_num = log["blockNumber"]
         .as_str()
         .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
         .unwrap_or(0);
+
+    // Suspect profile filter: flag ONLY if recipient is a fresh EOA (nonce <= 15) OR a genuinely unverified contract
+    if !is_suspicious_recipient(http, chain, &to_addr).await {
+        return;
+    }
+
+    // Receipt net-flow verification: eliminate normal DEX swaps, flashloan repays & router pass-throughs
+    // where equivalent value entered `from_addr` in the same transaction.
+    let Some(net_drain_usd) =
+        verify_net_outflow_usd(http, chain, &tx_hash, &from_addr, assets, min_drain_usd).await
+    else {
+        return;
+    };
 
     info!(
         chain = %chain,
@@ -232,7 +240,7 @@ async fn handle_transfer_frame(
         victim = %from_addr,
         suspect = %to_addr,
         token = asset.symbol,
-        usd = total_burst_usd,
+        usd = net_drain_usd,
         tx = %tx_hash,
         "ANOMALOUS OUTFLOW DETECTED - LAUNCHING ZACHXBT FORENSIC TRACE"
     );
@@ -251,7 +259,7 @@ async fn handle_transfer_frame(
         victim_contract: from_addr,
         suspect_recipient: to_addr,
         token_symbol: asset.symbol.to_string(),
-        amount_usd: total_burst_usd.min(i64::MAX as u128) as i64,
+        amount_usd: net_drain_usd.min(i64::MAX as u128) as i64,
         tx_hash,
         block_num,
         trace,
@@ -281,20 +289,39 @@ async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> boo
     for item in arr {
         let Some(id) = item["id"].as_u64() else { continue };
         let Some(res) = item["result"].as_str() else { continue };
-        let clean = res.trim_start_matches("0x");
+        let clean = res.trim_start_matches("0x").to_ascii_lowercase();
         match id {
-            0 => is_contract = !clean.is_empty(),
-            1 => nonce = u64::from_str_radix(clean, 16).unwrap_or(0),
+            // Ignore EIP-7702 smart-account delegation prefix (`0xef0100` + 20-byte address = 46 hex chars)
+            0 => is_contract = !clean.is_empty() && !(clean.len() == 46 && clean.starts_with("ef0100")),
+            1 => nonce = u64::from_str_radix(&clean, 16).unwrap_or(0),
             _ => {}
         }
     }
 
     if !is_contract {
-        // Fresh EOA receiving $250k+ directly from a protocol vault
-        return nonce <= 30;
+        // Fresh EOA receiving $1M+ net uncompensated outflow directly from a protocol vault
+        return nonce <= 15;
     }
 
-    // Contract recipient: check Sourcify v2 - verified protocol contracts are normal integrations, unverified contracts are classic exploiters!
+    // Contract recipient: check Blockscout v2 and Sourcify v2 - verified protocol contracts are normal integrations
+    let bs_host = match chain {
+        Chain::Ethereum => Some("https://eth.blockscout.com"),
+        Chain::Arbitrum => Some("https://arbitrum.blockscout.com"),
+        Chain::Base => Some("https://base.blockscout.com"),
+        Chain::Optimism => Some("https://optimism.blockscout.com"),
+        Chain::Solana => None,
+    };
+    if let Some(host) = bs_host {
+        let bs_url = format!("{host}/api/v2/addresses/{addr}");
+        if let Ok(r) = http.get(&bs_url).send().await {
+            if let Ok(v) = r.json::<Value>().await {
+                if v["is_verified"].as_bool().unwrap_or(false) {
+                    return false;
+                }
+            }
+        }
+    }
+
     if let Some(cid) = chain.evm_chain_id() {
         let url = format!("https://sourcify.dev/server/v2/contract/{cid}/{addr}");
         if let Ok(r) = http.get(&url).send().await {
@@ -306,6 +333,64 @@ async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> boo
     true
 }
 
+/// Inspects the full transaction receipt to verify that `victim` suffered a genuine net USD outflow
+/// rather than a balanced DEX swap (e.g. Uniswap V4 WETH <-> USDC) or flashloan repayment.
+async fn verify_net_outflow_usd(
+    http: &Client,
+    chain: Chain,
+    tx_hash: &str,
+    victim: &str,
+    assets: &[WatchedAsset],
+    min_drain_usd: u128,
+) -> Option<u128> {
+    if tx_hash.is_empty() {
+        return None;
+    }
+    let rpc_url = chain.rpc_url();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionReceipt",
+        "params": [tx_hash]
+    });
+    let resp = http.post(&rpc_url).json(&req).send().await.ok()?;
+    let v: Value = resp.json().await.ok()?;
+    let logs = v["result"]["logs"].as_array()?;
+
+    let mut out_usd: u128 = 0;
+    let mut in_usd: u128 = 0;
+    for lg in logs {
+        let Some(t_arr) = lg["topics"].as_array() else { continue };
+        if t_arr.len() < 3 {
+            continue;
+        }
+        let Some(t0) = t_arr[0].as_str() else { continue };
+        if !t0.eq_ignore_ascii_case(TOPIC_ERC20_TRANSFER) {
+            continue;
+        }
+        let Some(tok_raw) = lg["address"].as_str() else { continue };
+        let tok = tok_raw.to_ascii_lowercase();
+        let Some(asset) = assets.iter().find(|a| a.address == tok) else { continue };
+        let Some(f_addr) = t_arr[1].as_str().and_then(word_to_addr) else { continue };
+        let Some(t_addr) = t_arr[2].as_str().and_then(word_to_addr) else { continue };
+        let raw = parse_hex_u128(lg["data"].as_str().unwrap_or("0x0"));
+        let scale = 10u128.saturating_pow(asset.decimals).max(1);
+        let usd = raw.saturating_mul(asset.approx_usd_price as u128) / scale;
+        if f_addr == victim && t_addr != victim {
+            out_usd = out_usd.saturating_add(usd);
+        } else if t_addr == victim && f_addr != victim {
+            in_usd = in_usd.saturating_add(usd);
+        }
+    }
+
+    let net_out = out_usd.saturating_sub(in_usd);
+    if net_out >= min_drain_usd && in_usd.saturating_mul(10) < out_usd.saturating_mul(7) {
+        Some(net_out)
+    } else {
+        None
+    }
+}
+
 fn word_to_addr(word: &str) -> Option<String> {
     let clean = word.trim().strip_prefix("0x").unwrap_or(word.trim());
     if clean.len() != 64 {
@@ -314,15 +399,33 @@ fn word_to_addr(word: &str) -> Option<String> {
     Some(format!("0x{}", clean[24..64].to_ascii_lowercase()))
 }
 
-fn parse_hex_u128(hex_s: &str) -> u128 {
-    let clean = hex_s.trim().strip_prefix("0x").unwrap_or(hex_s.trim());
+pub fn parse_hex_u128(hex_s: &str) -> u128 {
+    let clean = hex_s
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(hex_s.trim())
+        .trim_start_matches('0');
     if clean.is_empty() {
         return 0;
     }
-    let slice = if clean.len() > 32 {
+    if clean.len() > 32 {
         return u128::MAX;
-    } else {
-        clean
-    };
-    u128::from_str_radix(slice, 16).unwrap_or(0)
+    }
+    u128::from_str_radix(clean, 16).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_abi_padded_32_byte_uint256_amounts_accurately() {
+        // 17.46 USDC = 17_460_000 (0x010a6b20) padded to 64 hex chars (32 bytes)
+        let abi_word = "0x00000000000000000000000000000000000000000000000000000000010a6b20";
+        assert_eq!(parse_hex_u128(abi_word), 17_460_000);
+        assert_eq!(
+            parse_hex_u128("0x0000000000000000000000000000000000000000000000000000000000000000"),
+            0
+        );
+    }
 }

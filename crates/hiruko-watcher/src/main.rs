@@ -299,10 +299,12 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
             .unwrap_or(4 * 3600);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(scan_secs));
+            // Skip immediate t=0 full rescan when DB already has a baseline
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 let opts = ScanOptions {
-                    concurrency: 8,
+                    concurrency: 4,
                     ..Default::default()
                 };
                 match run_scope_invariant_scan(&storage_scan, &opts).await {

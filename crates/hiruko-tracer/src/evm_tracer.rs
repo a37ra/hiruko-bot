@@ -523,7 +523,11 @@ async fn collect_forward_outflows(
                 }
                 let Some(to_p) = item.to.as_ref() else { continue };
                 let to_lc = to_p.hash.to_ascii_lowercase();
-                if to_lc.is_empty() || to_lc == addr {
+                if to_lc.is_empty()
+                    || to_lc == addr
+                    || to_lc == "0x0000000000000000000000000000000000000000"
+                    || to_lc == "0x000000000000000000000000000000000000dead"
+                {
                     continue;
                 }
                 total_wei_out = total_wei_out.saturating_add(wei);
@@ -572,7 +576,11 @@ async fn collect_forward_outflows(
             for tt in list.items.iter().take(6) {
                 let Some(to_p) = tt.to.as_ref() else { continue };
                 let to_lc = to_p.hash.to_ascii_lowercase();
-                if to_lc.is_empty() || to_lc == addr {
+                if to_lc.is_empty()
+                    || to_lc == addr
+                    || to_lc == "0x0000000000000000000000000000000000000000"
+                    || to_lc == "0x000000000000000000000000000000000000dead"
+                {
                     continue;
                 }
                 let sym = tt
@@ -660,11 +668,11 @@ async fn fetch_chain_footprint(
     for item in arr {
         let Some(id) = item["id"].as_u64() else { continue };
         let Some(hex_s) = item["result"].as_str() else { continue };
-        let clean = hex_s.trim_start_matches("0x");
+        let clean = hex_s.trim_start_matches("0x").to_ascii_lowercase();
         match id {
-            0 => bal_wei = u128::from_str_radix(clean, 16).unwrap_or(0),
-            1 => tx_cnt = u64::from_str_radix(clean, 16).unwrap_or(0),
-            2 => is_contract = !clean.is_empty(),
+            0 => bal_wei = u128::from_str_radix(clean.trim_start_matches('0'), 16).unwrap_or(0),
+            1 => tx_cnt = u64::from_str_radix(clean.trim_start_matches('0'), 16).unwrap_or(0),
+            2 => is_contract = !clean.is_empty() && !(clean.len() == 46 && clean.starts_with("ef0100")),
             _ => {}
         }
     }
