@@ -354,4 +354,8 @@ pub enum RadarAlert {
     },
     InvariantTriggered(InvariantFinding),
     AnomalousDrainDetected(Box<DrainIncident>),
+    RobinhoodPriorityAlert {
+        title: String,
+        details: String,
+    },
 }

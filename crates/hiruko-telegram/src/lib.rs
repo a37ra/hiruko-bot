@@ -287,6 +287,10 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             bounty_program_url(&inc.program_slug),
             format_trace_dossier(&inc.trace)
         ),
+        RadarAlert::RobinhoodPriorityAlert { title, details } => format!(
+            "‼️‼️‼️ [ROBINHOOD BOUNTY WATCH] ‼️‼️‼️\n{}\n\n{}\n‼️‼️‼️",
+            title, details
+        ),
     }
 }
 
@@ -321,9 +325,13 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
 
     match cmd {
         "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
+            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
                 .to_string(),
         ),
+        "/rh" | "/robinhood" => match storage.get_kv("robinhood_monitor_summary").await {
+            Ok(Some(txt)) => Some(txt),
+            _ => Some("Robinhood Chain monitor is initializing first snapshot...".to_string()),
+        },
         "/status" | "/scope" => {
             let Ok(st) = storage.stats().await else {
                 return Some("Failed to query SQLite storage.".to_string());

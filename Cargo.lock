@@ -627,6 +627,7 @@ name = "hiruko-watcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dotenvy",
  "hex",
  "hiruko-common",

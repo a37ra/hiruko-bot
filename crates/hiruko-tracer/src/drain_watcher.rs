@@ -1,9 +1,9 @@
 //! Real-time EVM anomalous liquidity outflow / exploit detector.
-//! Subscribes to canonical liquid ERC-20 `Transfer` logs (`WETH`, `USDC`, `USDT`, `WBTC`, `DAI`),
-//! filters `from` against the in-scope contract map in O(1) RAM, verifies suspect recipient profile,
-//! and automatically executes a full ZachXBT forensic trace on confirmed anomalies.
+//! Subscribes to canonical liquid ERC-20 `Transfer` logs, filters `from` against the in-scope
+//! contract map in O(1) RAM, strictly eliminates DEX swaps, aggregators, verified routers/Safes,
+//! and minor whale withdrawals (<20% of pool), and runs a ZachXBT forensic trace on real exploits.
 
-use crate::labels::{lookup_entity};
+use crate::labels::lookup_entity;
 use crate::trace_address;
 use hiruko_common::{
     ws::run_resilient_ws_loop, Chain, DrainIncident, EntityCategory, RadarAlert, ScopedContract,
@@ -20,6 +20,28 @@ use tracing::info;
 pub const TOPIC_ERC20_TRANSFER: &str =
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+/// Known AMM / DEX settlement topics that indicate routine trading or LP activity.
+const DEX_SWAP_AND_TRADE_TOPICS: &[&str] = &[
+    "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822", // Uniswap V2 Swap
+    "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67", // Uniswap V3 Swap
+    "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f", // Uniswap V4 Swap
+    "0xf208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec", // Uniswap V4 ModifyLiquidity
+    "0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17", // CoW GPv2 Trade
+    "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140", // Curve TokenExchange
+    "0x189c623b666b1b45b83d7178f39b8c087cb09774317ca2f53c2d3c3726f222a2", // Curve NG TokenExchange
+    "0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b", // Balancer Swap
+];
+
+/// Multisig / Timelock / Safe selectors (`execTransaction`, `execTransactionWithRole`, `executeBatch`).
+const GOVERNANCE_SAFE_SELECTORS: &[&str] = &[
+    "0x6a761202", // Gnosis Safe execTransaction
+    "0x5645263b", // Zodiac Roles execTransactionWithRole
+    "0x6c2b105b", // Zodiac Roles execTransactionWithRoleReturnData
+    "0x8d80ff0a", // MultiSend multiSend
+    "0x1cff79cd", // TimelockController execute
+    "0xe9ae5c53", // TimelockController executeBatch
+];
+
 pub type SharedScopeMap = Arc<RwLock<HashMap<(Chain, String), ScopedContract>>>;
 
 #[derive(Debug, Clone, Copy)]
@@ -33,26 +55,36 @@ struct WatchedAsset {
 fn chain_liquid_assets(chain: Chain) -> &'static [WatchedAsset] {
     match chain {
         Chain::Ethereum => &[
-            WatchedAsset { symbol: "WETH", address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", decimals: 18, approx_usd_price: 2600 },
-            WatchedAsset { symbol: "USDC", address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals: 6, approx_usd_price: 1 },
-            WatchedAsset { symbol: "USDT", address: "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals: 6, approx_usd_price: 1 },
-            WatchedAsset { symbol: "DAI",  address: "0x6b175474e89094c44da98b954eedeac495271d0f", decimals: 18, approx_usd_price: 1 },
-            WatchedAsset { symbol: "WBTC", address: "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", decimals: 8, approx_usd_price: 85000 },
+            WatchedAsset { symbol: "WETH",   address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", decimals: 18, approx_usd_price: 3000 },
+            WatchedAsset { symbol: "wstETH", address: "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0", decimals: 18, approx_usd_price: 3500 },
+            WatchedAsset { symbol: "USDC",   address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT",   address: "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "DAI",    address: "0x6b175474e89094c44da98b954eedeac495271d0f", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDS",   address: "0xdc035d45d973e3ec169d2276ddab16f1e407384f", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "sUSDS",  address: "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDe",   address: "0x4c9edd5852cd905f086c759e8383e09bff1e68b3", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "sUSDe",  address: "0x9d39a5de30e57443bff2a8307a4256c8797a3497", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "USD1",   address: "0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d", decimals: 18, approx_usd_price: 1 },
+            WatchedAsset { symbol: "PYUSD",  address: "0x6c3ea9036406852006290770bedfcaba0e23a0e8", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "WBTC",   address: "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", decimals: 8,  approx_usd_price: 90000 },
+            WatchedAsset { symbol: "cbBTC",  address: "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", decimals: 8,  approx_usd_price: 90000 },
+            WatchedAsset { symbol: "LBTC",   address: "0x8236a87084f8b84306f72007f36f2618a5634494", decimals: 8,  approx_usd_price: 90000 },
         ],
         Chain::Arbitrum => &[
-            WatchedAsset { symbol: "WETH", address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", decimals: 18, approx_usd_price: 2600 },
-            WatchedAsset { symbol: "USDC", address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6, approx_usd_price: 1 },
-            WatchedAsset { symbol: "USDT", address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", decimals: 6, approx_usd_price: 1 },
-            WatchedAsset { symbol: "WBTC", address: "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f", decimals: 8, approx_usd_price: 85000 },
+            WatchedAsset { symbol: "WETH",   address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", decimals: 18, approx_usd_price: 3000 },
+            WatchedAsset { symbol: "USDC",   address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT",   address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "WBTC",   address: "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f", decimals: 8,  approx_usd_price: 90000 },
         ],
         Chain::Base => &[
-            WatchedAsset { symbol: "WETH", address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 2600 },
-            WatchedAsset { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "WETH",   address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 3000 },
+            WatchedAsset { symbol: "USDC",   address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "cbBTC",  address: "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", decimals: 8,  approx_usd_price: 90000 },
         ],
         Chain::Optimism => &[
-            WatchedAsset { symbol: "WETH", address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 2600 },
-            WatchedAsset { symbol: "USDC", address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6, approx_usd_price: 1 },
-            WatchedAsset { symbol: "USDT", address: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", decimals: 6, approx_usd_price: 1 },
+            WatchedAsset { symbol: "WETH",   address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 3000 },
+            WatchedAsset { symbol: "USDC",   address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "USDT",   address: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", decimals: 6,  approx_usd_price: 1 },
         ],
         Chain::Solana => &[],
     }
@@ -74,7 +106,9 @@ pub fn spawn_evm_drain_watcher(
     if assets.is_empty() {
         return;
     }
-    let token_addrs: Vec<&str> = assets.iter().map(|a| a.address).collect();
+    // Subscribe only to the highest-liquidity core tokens so WS filters stay tiny & fast,
+    // while `assets` full list is used during receipt net-flow calculation.
+    let sub_tokens: Vec<&str> = assets.iter().take(5).map(|a| a.address).collect();
     let sub_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -82,7 +116,7 @@ pub fn spawn_evm_drain_watcher(
         "params": [
             "logs",
             {
-                "address": token_addrs,
+                "address": sub_tokens,
                 "topics": [TOPIC_ERC20_TRANSFER]
             }
         ]
@@ -92,10 +126,10 @@ pub fn spawn_evm_drain_watcher(
     let min_drain_usd: u128 = std::env::var("HIRUKO_DRAIN_MIN_USD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1_000_000);
+        .unwrap_or(1_500_000);
 
     let http = Client::builder()
-        .user_agent("Mozilla/5.0 HirukoTracer/0.3")
+        .user_agent("Mozilla/5.0 HirukoTracer/0.4")
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap_or_default();
@@ -162,10 +196,9 @@ async fn handle_transfer_frame(
     let Some(from_addr) = topics[1].as_str().and_then(word_to_addr) else { return };
     let Some(to_addr) = topics[2].as_str().and_then(word_to_addr) else { return };
     if from_addr == to_addr || to_addr == "0x0000000000000000000000000000000000000000" {
-        return; // burn or self-transfer
+        return;
     }
 
-    // O(1) check: must originate FROM a watched in-scope contract and NOT go to another in-scope contract
     let victim = {
         let guard = scope.read().await;
         if guard.contains_key(&(chain, to_addr.clone())) {
@@ -177,7 +210,6 @@ async fn handle_transfer_frame(
         v_c
     };
 
-    // Suppress whitelisted DeFi routers & major CEX hot wallets receiving routine settlements
     if let Some(tag) = lookup_entity(&to_addr) {
         if matches!(tag.category, EntityCategory::DefiRouter | EntityCategory::Exchange) {
             return;
@@ -189,11 +221,11 @@ async fn handle_transfer_frame(
     let usd_est = raw_amount
         .saturating_mul(asset.approx_usd_price as u128)
         / scale.max(1);
-    if usd_est < 25_000 {
+    if usd_est < 100_000 {
         return;
     }
 
-    let total_burst_usd = {
+    {
         let mut map = bursts.lock().await;
         let entry = map
             .entry((from_addr.clone(), to_addr.clone()))
@@ -202,7 +234,7 @@ async fn handle_transfer_frame(
                 accumulated_usd: 0,
                 alerted: false,
             });
-        if entry.window_start.elapsed() > Duration::from_secs(60) {
+        if entry.window_start.elapsed() > Duration::from_secs(300) {
             entry.window_start = Instant::now();
             entry.accumulated_usd = 0;
             entry.alerted = false;
@@ -212,8 +244,7 @@ async fn handle_transfer_frame(
             return;
         }
         entry.alerted = true;
-        entry.accumulated_usd
-    };
+    }
 
     let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
     let block_num = log["blockNumber"]
@@ -221,15 +252,23 @@ async fn handle_transfer_frame(
         .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
         .unwrap_or(0);
 
-    // Suspect profile filter: flag ONLY if recipient is a fresh EOA (nonce <= 15) OR a genuinely unverified contract
+    // 1. Recipient must be a fresh EOA (nonce <= 10) OR an unverified contract
     if !is_suspicious_recipient(http, chain, &to_addr).await {
         return;
     }
 
-    // Receipt net-flow verification: eliminate normal DEX swaps, flashloan repays & router pass-throughs
-    // where equivalent value entered `from_addr` in the same transaction.
-    let Some(net_drain_usd) =
-        verify_net_outflow_usd(http, chain, &tx_hash, &from_addr, assets, min_drain_usd).await
+    // 2. Strict Exploit Verification: reject DEX/CoW swaps, Safe/Zodiac multisig txs,
+    //    verified routers, and routine <25% pool withdrawals!
+    let Some(net_drain_usd) = verify_true_exploit_outflow(
+        http,
+        chain,
+        &tx_hash,
+        &from_addr,
+        asset,
+        assets,
+        min_drain_usd,
+    )
+    .await
     else {
         return;
     };
@@ -242,7 +281,7 @@ async fn handle_transfer_frame(
         token = asset.symbol,
         usd = net_drain_usd,
         tx = %tx_hash,
-        "ANOMALOUS OUTFLOW DETECTED - LAUNCHING ZACHXBT FORENSIC TRACE"
+        "CONFIRMED ANOMALOUS EXPLOIT OUTFLOW - LAUNCHING ZACHXBT FORENSIC TRACE"
     );
 
     let trace = trace_address(http, chain, &to_addr)
@@ -272,6 +311,35 @@ async fn handle_transfer_frame(
     }
 }
 
+async fn is_verified_contract(http: &Client, chain: Chain, addr: &str) -> bool {
+    let bs_host = match chain {
+        Chain::Ethereum => Some("https://eth.blockscout.com"),
+        Chain::Arbitrum => Some("https://arbitrum.blockscout.com"),
+        Chain::Base => Some("https://base.blockscout.com"),
+        Chain::Optimism => Some("https://optimism.blockscout.com"),
+        Chain::Solana => None,
+    };
+    if let Some(host) = bs_host {
+        let bs_url = format!("{host}/api/v2/addresses/{addr}");
+        if let Ok(r) = http.get(&bs_url).send().await {
+            if let Ok(v) = r.json::<Value>().await {
+                if v["is_verified"].as_bool().unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(cid) = chain.evm_chain_id() {
+        let url = format!("https://sourcify.dev/server/v2/contract/{cid}/{addr}");
+        if let Ok(r) = http.get(&url).send().await {
+            if r.status().is_success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> bool {
     let rpc_url = chain.rpc_url();
     let batch = json!([
@@ -291,55 +359,31 @@ async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> boo
         let Some(res) = item["result"].as_str() else { continue };
         let clean = res.trim_start_matches("0x").to_ascii_lowercase();
         match id {
-            // Ignore EIP-7702 smart-account delegation prefix (`0xef0100` + 20-byte address = 46 hex chars)
             0 => is_contract = !clean.is_empty() && !(clean.len() == 46 && clean.starts_with("ef0100")),
-            1 => nonce = u64::from_str_radix(&clean, 16).unwrap_or(0),
+            1 => nonce = u64::from_str_radix(clean.trim_start_matches('0'), 16).unwrap_or(0),
             _ => {}
         }
     }
 
     if !is_contract {
-        // Fresh EOA receiving $1M+ net uncompensated outflow directly from a protocol vault
-        return nonce <= 15;
+        return nonce <= 10;
     }
 
-    // Contract recipient: check Blockscout v2 and Sourcify v2 - verified protocol contracts are normal integrations
-    let bs_host = match chain {
-        Chain::Ethereum => Some("https://eth.blockscout.com"),
-        Chain::Arbitrum => Some("https://arbitrum.blockscout.com"),
-        Chain::Base => Some("https://base.blockscout.com"),
-        Chain::Optimism => Some("https://optimism.blockscout.com"),
-        Chain::Solana => None,
-    };
-    if let Some(host) = bs_host {
-        let bs_url = format!("{host}/api/v2/addresses/{addr}");
-        if let Ok(r) = http.get(&bs_url).send().await {
-            if let Ok(v) = r.json::<Value>().await {
-                if v["is_verified"].as_bool().unwrap_or(false) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    if let Some(cid) = chain.evm_chain_id() {
-        let url = format!("https://sourcify.dev/server/v2/contract/{cid}/{addr}");
-        if let Ok(r) = http.get(&url).send().await {
-            if r.status().is_success() {
-                return false;
-            }
-        }
-    }
-    true
+    !is_verified_contract(http, chain, addr).await
 }
 
-/// Inspects the full transaction receipt to verify that `victim` suffered a genuine net USD outflow
-/// rather than a balanced DEX swap (e.g. Uniswap V4 WETH <-> USDC) or flashloan repayment.
-async fn verify_net_outflow_usd(
+/// Strictly confirms an actual exploit rather than a DEX swap, CoW batch trade,
+/// multisig treasury transfer, or routine whale withdrawal:
+/// 1. Rejects Gnosis Safe / Timelock / Zodiac `tx.input` selectors.
+/// 2. If `tx.to != victim`, rejects verified public routers/aggregators (CoW Settlement, 1inch, Bundlers).
+/// 3. Rejects transactions containing AMM `Swap` / `Trade` events where `victim` also received ANY token transfer.
+/// 4. Requires EITHER `>= 25%` depletion of `victim`'s token balance OR `>= $10M` uncompensated drain.
+async fn verify_true_exploit_outflow(
     http: &Client,
     chain: Chain,
     tx_hash: &str,
     victim: &str,
+    drained_asset: &WatchedAsset,
     assets: &[WatchedAsset],
     min_drain_usd: u128,
 ) -> Option<u128> {
@@ -347,32 +391,75 @@ async fn verify_net_outflow_usd(
         return None;
     }
     let rpc_url = chain.rpc_url();
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_getTransactionReceipt",
-        "params": [tx_hash]
-    });
-    let resp = http.post(&rpc_url).json(&req).send().await.ok()?;
-    let v: Value = resp.json().await.ok()?;
-    let logs = v["result"]["logs"].as_array()?;
+    let bal_calldata = format!(
+        "0x70a08231000000000000000000000000{}",
+        victim.trim_start_matches("0x")
+    );
+    let batch = json!([
+        { "jsonrpc": "2.0", "id": 0, "method": "eth_getTransactionByHash", "params": [tx_hash] },
+        { "jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionReceipt", "params": [tx_hash] },
+        { "jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{ "to": drained_asset.address, "data": bal_calldata }, "latest"] }
+    ]);
+    let resp = http.post(&rpc_url).json(&batch).send().await.ok()?;
+    let items: Vec<Value> = resp.json().await.ok()?;
 
+    let mut tx_obj = &Value::Null;
+    let mut rcpt_obj = &Value::Null;
+    let mut remaining_raw = 0u128;
+    for it in &items {
+        match it["id"].as_u64() {
+            Some(0) => tx_obj = &it["result"],
+            Some(1) => rcpt_obj = &it["result"],
+            Some(2) => remaining_raw = parse_hex_u128(it["result"].as_str().unwrap_or("0x0")),
+            _ => {}
+        }
+    }
+
+    // 1. Check top-level transaction target & calldata selector
+    let input_hex = tx_obj["input"].as_str().unwrap_or("0x").to_ascii_lowercase();
+    if input_hex.len() >= 10 {
+        let sel = &input_hex[..10];
+        if GOVERNANCE_SAFE_SELECTORS.contains(&sel) {
+            return None;
+        }
+    }
+    if let Some(tx_to_raw) = tx_obj["to"].as_str() {
+        let tx_to = tx_to_raw.to_ascii_lowercase();
+        if tx_to != victim {
+            if lookup_entity(&tx_to).is_some() || is_verified_contract(http, chain, &tx_to).await {
+                // Top-level entrypoint is a known/verified router, settlement contract, or Safe
+                return None;
+            }
+        }
+    }
+
+    // 2. Inspect receipt logs for AMM swaps and multi-token inflows
+    let logs = rcpt_obj["logs"].as_array()?;
     let mut out_usd: u128 = 0;
     let mut in_usd: u128 = 0;
+    let mut has_swap_or_trade = false;
+    let mut has_any_token_inflow_to_victim = false;
+
     for lg in logs {
         let Some(t_arr) = lg["topics"].as_array() else { continue };
-        if t_arr.len() < 3 {
+        let Some(t0) = t_arr.first().and_then(|x| x.as_str()) else { continue };
+        let t0_lc = t0.to_ascii_lowercase();
+
+        if DEX_SWAP_AND_TRADE_TOPICS.contains(&t0_lc.as_str()) {
+            has_swap_or_trade = true;
+        }
+        if t_arr.len() < 3 || t0_lc != TOPIC_ERC20_TRANSFER {
             continue;
         }
-        let Some(t0) = t_arr[0].as_str() else { continue };
-        if !t0.eq_ignore_ascii_case(TOPIC_ERC20_TRANSFER) {
-            continue;
+        let Some(f_addr) = t_arr[1].as_str().and_then(word_to_addr) else { continue };
+        let Some(t_addr) = t_arr[2].as_str().and_then(word_to_addr) else { continue };
+        if t_addr == victim && f_addr != "0x0000000000000000000000000000000000000000" {
+            has_any_token_inflow_to_victim = true;
         }
+
         let Some(tok_raw) = lg["address"].as_str() else { continue };
         let tok = tok_raw.to_ascii_lowercase();
         let Some(asset) = assets.iter().find(|a| a.address == tok) else { continue };
-        let Some(f_addr) = t_arr[1].as_str().and_then(word_to_addr) else { continue };
-        let Some(t_addr) = t_arr[2].as_str().and_then(word_to_addr) else { continue };
         let raw = parse_hex_u128(lg["data"].as_str().unwrap_or("0x0"));
         let scale = 10u128.saturating_pow(asset.decimals).max(1);
         let usd = raw.saturating_mul(asset.approx_usd_price as u128) / scale;
@@ -383,12 +470,25 @@ async fn verify_net_outflow_usd(
         }
     }
 
-    let net_out = out_usd.saturating_sub(in_usd);
-    if net_out >= min_drain_usd && in_usd.saturating_mul(10) < out_usd.saturating_mul(7) {
-        Some(net_out)
-    } else {
-        None
+    // If a DEX swap/trade occurred and `victim` received any ERC-20 token (even unlisted), it's a swap!
+    if has_swap_or_trade && has_any_token_inflow_to_victim {
+        return None;
     }
+
+    let net_out = out_usd.saturating_sub(in_usd);
+    if net_out < min_drain_usd || in_usd.saturating_mul(10) >= out_usd.saturating_mul(5) {
+        return None;
+    }
+
+    // 3. Pool reserve depletion check: must drain >= 25% of victim's pre-tx balance (net_out * 3 >= remaining)
+    //    OR exceed $10M net uncompensated outflow via an unverified entrypoint.
+    let rem_scale = 10u128.saturating_pow(drained_asset.decimals).max(1);
+    let remaining_usd = remaining_raw.saturating_mul(drained_asset.approx_usd_price as u128) / rem_scale;
+    if net_out < 10_000_000 && net_out.saturating_mul(3) < remaining_usd {
+        return None;
+    }
+
+    Some(net_out)
 }
 
 fn word_to_addr(word: &str) -> Option<String> {
@@ -420,7 +520,6 @@ mod tests {
 
     #[test]
     fn parses_abi_padded_32_byte_uint256_amounts_accurately() {
-        // 17.46 USDC = 17_460_000 (0x010a6b20) padded to 64 hex chars (32 bytes)
         let abi_word = "0x00000000000000000000000000000000000000000000000000000000010a6b20";
         assert_eq!(parse_hex_u128(abi_word), 17_460_000);
         assert_eq!(

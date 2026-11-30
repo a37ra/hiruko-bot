@@ -82,39 +82,20 @@ async fn handle_solana_frame(
 
     let slot = res["context"]["slot"].as_u64().unwrap_or(0);
 
-    // Fast path: Solana runtime explicitly logs `Upgraded program <PROGRAM_ID>` on BPF upgrades!
+    // Solana runtime explicitly logs `Upgraded program <PROGRAM_ID>` on real BPF bytecode upgrades.
+    // Ignore unrelated transactions that merely include an in-scope address in LUTs alongside SPL SetAuthority.
     if let Some(pid) = upgraded_prog {
-        check_and_emit_solana_upgrade(&pid, "BpfProgramUpgraded", sig, slot, scope, storage, http, alert_tx).await;
-        return;
-    }
-
-    // Also inspect rare Authority/Upgrade calls where logs mention Upgrade without the summary line
-    let looks_like_upgrade = logs.iter().any(|l| {
-        l.as_str()
-            .map(|s| s.contains("Upgrade") || s.contains("SetAuthority"))
-            .unwrap_or(false)
-    });
-    if !looks_like_upgrade {
-        return;
-    }
-
-    let rpc_url = Chain::Solana.rpc_url();
-    let req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getTransaction",
-        "params": [sig, { "encoding": "json", "maxSupportedTransactionVersion": 1, "commitment": "confirmed" }]
-    });
-    let Ok(resp) = http.post(&rpc_url).json(&req).send().await else { return };
-    let Ok(tx_json) = resp.json::<serde_json::Value>().await else { return };
-    let Some(keys) = tx_json["result"]["transaction"]["message"]["accountKeys"].as_array() else {
-        return;
-    };
-    for k in keys {
-        let pk_opt = k.as_str().or_else(|| k["pubkey"].as_str());
-        if let Some(pk) = pk_opt {
-            check_and_emit_solana_upgrade(pk, "BpfUpgradeOrAuthorityTx", sig, slot, scope, storage, http, alert_tx).await;
-        }
+        check_and_emit_solana_upgrade(
+            &pid,
+            "BpfProgramUpgraded",
+            sig,
+            slot,
+            scope,
+            storage,
+            http,
+            alert_tx,
+        )
+        .await;
     }
 }
 

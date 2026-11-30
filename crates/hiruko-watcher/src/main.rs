@@ -1,4 +1,5 @@
 mod evm_watcher;
+mod robinhood_watcher;
 mod solana_watcher;
 mod source_diff;
 
@@ -13,6 +14,7 @@ use hiruko_tracer::{
     build_tracer_http, format_trace_dossier, spawn_evm_drain_watcher, trace_address,
 };
 use reqwest::Client;
+use robinhood_watcher::spawn_robinhood_bounty_watcher;
 use solana_watcher::spawn_solana_upgrade_watcher;
 use source_diff::compute_evm_upgrade_diff;
 use std::collections::HashMap;
@@ -334,8 +336,9 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         spawn_evm_drain_watcher(chain, scope.clone(), storage.clone(), alert_tx.clone());
     }
     spawn_solana_upgrade_watcher(scope.clone(), storage.clone(), alert_tx.clone());
+    spawn_robinhood_bounty_watcher(storage.clone(), alert_tx.clone());
 
-    info!("Hiruko radar active (Phase 0 + Phase 1 + Phase 2 + Phase 3 across Ethereum, Arbitrum, Base, Optimism, Solana). Press Ctrl+C to stop.");
+    info!("Hiruko radar active (Phase 0..3 + Robinhood Bounty Watch across Ethereum, Arbitrum, Base, Optimism, Solana, Robinhood). Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down Hiruko");
     Ok(())

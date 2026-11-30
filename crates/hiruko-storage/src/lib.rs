@@ -187,6 +187,45 @@ impl Storage {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at_utc INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let val = sqlx::query_scalar::<_, String>("SELECT value_json FROM kv_state WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(val)
+    }
+
+    pub async fn set_kv(&self, key: &str, value_json: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            INSERT INTO kv_state (key, value_json, updated_at_utc)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_utc = excluded.updated_at_utc
+            "#,
+        )
+        .bind(key)
+        .bind(value_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
