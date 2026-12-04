@@ -3,12 +3,16 @@
 //! matches an in-scope Solana Immunefi program ID.
 
 use crate::evm_watcher::ScopeMap;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use hiruko_common::{ws::run_resilient_ws_loop, Chain, DiffReport, RadarAlert};
 use hiruko_scanner::scan_and_persist_one;
 use hiruko_storage::Storage;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 pub const BPF_UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 
@@ -125,7 +129,7 @@ async fn check_and_emit_solana_upgrade(
         "IN-SCOPE SOLANA PROGRAM UPGRADE DETECTED"
     );
 
-    let diff = DiffReport::default();
+    let diff = fetch_solana_elf_diff(http, storage, pid).await;
     let diff_json = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".to_string());
     let is_new = storage
         .record_upgrade_event(
@@ -168,5 +172,219 @@ async fn check_and_emit_solana_upgrade(
                 let _ = alert_tx.send(ia).await;
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SolanaElfMeta {
+    elf_bytes: usize,
+    instructions: Vec<String>,
+}
+
+/// Fetches the upgraded program's `ProgramData` ELF64 binary, extracts exact ELF size and
+/// Anchor `"Instruction: <Name>"` markers, compares against the previous snapshot in SQLite KV,
+/// and drops the temporary ELF buffer immediately to stay lean on low-RAM VMs.
+async fn fetch_solana_elf_diff(http: &Client, storage: &Storage, pid: &str) -> DiffReport {
+    let mut diff = DiffReport::default();
+    let kv_key = format!("solana_elf_meta:{}", pid);
+    let prev_meta: Option<SolanaElfMeta> = storage
+        .get_kv(&kv_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    if let Some(ref prev) = prev_meta {
+        diff.old_code_bytes = prev.elf_bytes;
+    }
+
+    let rpc_url = Chain::Solana.rpc_url();
+    let Ok(prog_data_addr) = fetch_program_data_address(http, &rpc_url, pid).await else {
+        warn!(program_id = %pid, "Failed to resolve Solana programData address");
+        return diff;
+    };
+
+    let elf_summary = match fetch_and_analyze_program_elf(http, &rpc_url, &prog_data_addr).await {
+        Ok(meta) => meta,
+        Err(e) => {
+            warn!(program_id = %pid, error = %e, "Failed to fetch Solana ProgramData ELF");
+            return diff;
+        }
+    };
+
+    diff.contract_name = Some("sBPF ELF64".to_string());
+    diff.new_code_bytes = elf_summary.elf_bytes;
+
+    let new_set: BTreeSet<String> = elf_summary.instructions.iter().cloned().collect();
+    if let Some(prev) = prev_meta {
+        let old_set: BTreeSet<String> = prev.instructions.iter().cloned().collect();
+        let added: Vec<String> = new_set.difference(&old_set).cloned().collect();
+        let removed: Vec<String> = old_set.difference(&new_set).cloned().collect();
+        let delta = (elf_summary.elf_bytes as i64) - (prev.elf_bytes as i64);
+
+        diff.added_functions = added.clone();
+        diff.preview_lines.push(format!(
+            "ProgramData: {} (ELF delta: {:+}B, {} Anchor instructions)",
+            prog_data_addr,
+            delta,
+            new_set.len()
+        ));
+        if !added.is_empty() {
+            diff.preview_lines.push(format!("+ New instructions: {}", added.join(", ")));
+        }
+        if !removed.is_empty() {
+            diff.preview_lines.push(format!("- Removed instructions: {}", removed.join(", ")));
+        }
+        if added.is_empty() && removed.is_empty() {
+            diff.preview_lines
+                .push("No new/removed Anchor instruction names (internal logic patch)".to_string());
+        }
+    } else {
+        diff.preview_lines.push(format!(
+            "ProgramData: {} (first ELF snapshot: {}B, {} Anchor instructions)",
+            prog_data_addr,
+            elf_summary.elf_bytes,
+            new_set.len()
+        ));
+        if !elf_summary.instructions.is_empty() {
+            let sample = elf_summary
+                .instructions
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            diff.preview_lines.push(format!("Sample instructions: {}", sample));
+        }
+    }
+
+    if let Ok(json_meta) = serde_json::to_string(&elf_summary) {
+        let _ = storage.set_kv(&kv_key, &json_meta).await;
+    }
+
+    diff
+}
+
+async fn fetch_program_data_address(
+    http: &Client,
+    rpc_url: &str,
+    pid: &str,
+) -> anyhow::Result<String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [pid, {"encoding": "jsonParsed"}]
+    });
+    let resp: Value = http.post(rpc_url).json(&body).send().await?.json().await?;
+    resp["result"]["value"]["data"]["parsed"]["info"]["programData"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("programData field not found"))
+}
+
+async fn fetch_and_analyze_program_elf(
+    http: &Client,
+    rpc_url: &str,
+    program_data_addr: &str,
+) -> anyhow::Result<SolanaElfMeta> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [program_data_addr, {"encoding": "base64"}]
+    });
+    let resp: Value = http.post(rpc_url).json(&body).send().await?.json().await?;
+    let b64_str = resp["result"]["value"]["data"][0]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("base64 ProgramData payload missing"))?;
+    let raw = B64.decode(b64_str)?;
+    // UpgradeableLoaderState::ProgramData has a 45-byte metadata prefix before the ELF64 binary.
+    if raw.len() <= 45 {
+        anyhow::bail!("ProgramData account too short ({} bytes)", raw.len());
+    }
+    let elf = &raw[45..];
+    let elf_bytes = parse_elf64_exact_size(elf);
+    let trimmed_elf = &elf[..elf_bytes.min(elf.len())];
+    let instructions = extract_anchor_instructions(trimmed_elf);
+    Ok(SolanaElfMeta {
+        elf_bytes,
+        instructions,
+    })
+}
+
+/// Computes exact ELF64 binary size from header (`e_shoff + e_shentsize * e_shnum`),
+/// falling back to trimmed non-zero length if the ELF header is absent or malformed.
+pub fn parse_elf64_exact_size(elf: &[u8]) -> usize {
+    if elf.len() >= 64 && &elf[0..4] == b"\x7fELF" && elf[4] == 2 {
+        let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap_or([0; 8])) as usize;
+        let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap_or([0; 2])) as usize;
+        let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap_or([0; 2])) as usize;
+        let exact = e_shoff.saturating_add(e_shentsize.saturating_mul(e_shnum));
+        if exact >= 64 && exact <= elf.len() {
+            return exact;
+        }
+    }
+    let mut end = elf.len();
+    while end > 0 && elf[end - 1] == 0 {
+        end -= 1;
+    }
+    end
+}
+
+/// Scans raw sBPF ELF bytes for Anchor log markers `"Instruction: <Name>"`.
+pub fn extract_anchor_instructions(elf: &[u8]) -> Vec<String> {
+    const NEEDLE: &[u8] = b"Instruction: ";
+    let mut set = BTreeSet::new();
+    let mut i = 0;
+    while i + NEEDLE.len() < elf.len() {
+        if &elf[i..i + NEEDLE.len()] == NEEDLE {
+            let start = i + NEEDLE.len();
+            let mut end = start;
+            while end < elf.len() && end - start < 64 {
+                let b = elf[end];
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                if let Ok(name) = std::str::from_utf8(&elf[start..end]) {
+                    // Filter out noisy single-char fragments
+                    if name.len() >= 2 && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                        set.insert(name.to_string());
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_elf64_exact_size_with_trailing_zeros() {
+        let mut buf = vec![0u8; 4096];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELF64
+        buf[40..48].copy_from_slice(&(1024u64).to_le_bytes()); // e_shoff
+        buf[58..60].copy_from_slice(&(64u16).to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&(10u16).to_le_bytes()); // e_shnum
+        // exact = 1024 + 64 * 10 = 1664 even though tail bytes are 0
+        assert_eq!(parse_elf64_exact_size(&buf), 1664);
+    }
+
+    #[test]
+    fn extracts_unique_anchor_instructions() {
+        let data = b"\x00Instruction: BuyV3\x00Instruction: SellV3\nInstruction: BuyV3\x00Instruction: CollectCreatorFee\x00";
+        let insns = extract_anchor_instructions(data);
+        assert_eq!(insns, vec!["BuyV3", "CollectCreatorFee", "SellV3"]);
     }
 }

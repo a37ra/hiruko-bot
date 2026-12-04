@@ -1,9 +1,11 @@
+mod custom_watchers;
 mod evm_watcher;
 mod robinhood_watcher;
 mod solana_watcher;
 mod source_diff;
 
 use anyhow::{anyhow, Result};
+use custom_watchers::{spawn_pump_docs_watcher, spawn_rysk_whitelist_watcher};
 use evm_watcher::{spawn_evm_chain_watcher, ScopeMap};
 use hiruko_common::{Chain, FindingSeverity, RadarAlert, ScopedContract};
 use hiruko_scanner::{run_scope_invariant_scan, ScanOptions};
@@ -337,8 +339,10 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
     }
     spawn_solana_upgrade_watcher(scope.clone(), storage.clone(), alert_tx.clone());
     spawn_robinhood_bounty_watcher(storage.clone(), alert_tx.clone());
+    spawn_pump_docs_watcher(storage.clone(), alert_tx.clone());
+    spawn_rysk_whitelist_watcher(storage.clone(), alert_tx.clone());
 
-    info!("Hiruko radar active (Phase 0..3 + Robinhood Bounty Watch across Ethereum, Arbitrum, Base, Optimism, Solana, Robinhood). Press Ctrl+C to stop.");
+    info!("Hiruko radar active (Phase 0..3 + Robinhood + Pump Docs + Rysk Whitelist across Ethereum, Arbitrum, Base, Optimism, Solana, HyperEVM, Robinhood). Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down Hiruko");
     Ok(())

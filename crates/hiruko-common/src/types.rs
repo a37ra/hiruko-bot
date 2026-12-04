@@ -358,4 +358,9 @@ pub enum RadarAlert {
         title: String,
         details: String,
     },
+    CustomWatchAlert {
+        tag: String,
+        title: String,
+        details: String,
+    },
 }

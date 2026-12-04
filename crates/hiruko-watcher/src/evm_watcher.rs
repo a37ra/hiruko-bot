@@ -19,6 +19,8 @@ pub const TOPIC_BEACON_UPGRADED: &str =
     "0x1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e";
 pub const TOPIC_ADMIN_CHANGED: &str =
     "0x7e644d79422f17c01e4894b5f4f588d331ebfa28653d42ae832dc59e38c9798f";
+pub const EIP1967_IMPL_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 pub type ScopeMap = Arc<RwLock<HashMap<(Chain, String), ScopedContract>>>;
 
@@ -123,6 +125,26 @@ async fn handle_evm_ws_frame(
         .unwrap_or(0);
 
     let old_impl = target.proxy_impl.clone().filter(|s| !s.is_empty());
+
+    // Suppress intermediate OP Stack `StorageSetter` / multi-step atomic proxy upgrades:
+    // if the proxy's live EIP-1967 implementation slot on-chain already differs from `new_addr`,
+    // this log is a transient mid-tx step and the final live impl event will carry the real diff.
+    if event_kind == "Upgraded" {
+        let live_impl = fetch_live_eip1967_impl(http, chain, &addr).await;
+        if should_suppress_intermediate_upgrade(event_kind, &new_addr, live_impl.as_deref()) {
+            info!(
+                chain = %chain,
+                project = %target.project_name,
+                proxy = %addr,
+                transient_impl = %new_addr,
+                live_impl = ?live_impl,
+                tx = %tx_hash,
+                "Suppressed intermediate multi-step/StorageSetter proxy upgrade log"
+            );
+            return;
+        }
+    }
+
     info!(
         chain = %chain,
         project = %target.project_name,
@@ -221,4 +243,71 @@ fn parse_second_word_address(data_hex: &str) -> Option<String> {
         return None;
     }
     parse_address_from_word(&clean[64..128])
+}
+
+async fn fetch_live_eip1967_impl(http: &Client, chain: Chain, proxy_addr: &str) -> Option<String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getStorageAt",
+        "params": [proxy_addr, EIP1967_IMPL_SLOT, "latest"]
+    });
+    let resp = http
+        .post(chain.rpc_url())
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    let word = resp["result"].as_str()?;
+    parse_address_from_word(word)
+}
+
+pub fn should_suppress_intermediate_upgrade(
+    event_kind: &str,
+    new_addr: &str,
+    live_impl: Option<&str>,
+) -> bool {
+    if event_kind != "Upgraded" {
+        return false;
+    }
+    let Some(live) = live_impl else {
+        return false;
+    };
+    !live.eq_ignore_ascii_case(new_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_storage_setter_when_live_impl_differs() {
+        assert!(should_suppress_intermediate_upgrade(
+            "Upgraded",
+            "0x1111111111111111111111111111111111111111",
+            Some("0x24557a6f33333333333333333333333333333333")
+        ));
+    }
+
+    #[test]
+    fn allows_final_live_impl_and_rpc_fallback() {
+        assert!(!should_suppress_intermediate_upgrade(
+            "Upgraded",
+            "0x24557a6f33333333333333333333333333333333",
+            Some("0x24557A6F33333333333333333333333333333333")
+        ));
+        assert!(!should_suppress_intermediate_upgrade(
+            "Upgraded",
+            "0x1111111111111111111111111111111111111111",
+            None
+        ));
+        assert!(!should_suppress_intermediate_upgrade(
+            "BeaconUpgraded",
+            "0x1111111111111111111111111111111111111111",
+            Some("0x24557a6f33333333333333333333333333333333")
+        ));
+    }
 }

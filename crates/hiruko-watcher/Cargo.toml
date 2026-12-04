@@ -24,4 +24,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 dotenvy = { workspace = true }
 hex = { workspace = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
