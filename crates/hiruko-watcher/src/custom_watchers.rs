@@ -16,11 +16,12 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const PUMP_DOCS_COMMITS_URL: &str =
-    "https://api.github.com/repos/pump-fun/pump-public-docs/commits?per_page=3";
+    "https://api.github.com/repos/pump-fun/pump-public-docs/commits?per_page=10";
 const PUMP_DOCS_COMMIT_BASE: &str =
     "https://api.github.com/repos/pump-fun/pump-public-docs/commits/";
 
 const KV_PUMP_LAST_SHA: &str = "pump_public_docs_last_sha";
+const KV_PUMP_ETAG: &str = "pump_public_docs_etag";
 const KV_PUMP_STATUS: &str = "pump_docs_status";
 const KV_RYSK_STATUS: &str = "rysk_wl_status";
 
@@ -161,10 +162,34 @@ async fn poll_pump_docs_once(
             req = req.bearer_auth(tok.trim());
         }
     }
+    if let Ok(Some(etag)) = storage.get_kv(KV_PUMP_ETAG).await {
+        if !etag.trim().is_empty() {
+            req = req.header("If-None-Match", etag.trim());
+        }
+    }
 
     let resp = req.send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        let short_sha = storage
+            .get_kv(KV_PUMP_LAST_SHA)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.chars().take(7).collect::<String>())
+            .unwrap_or_else(|| "-".to_string());
+        let status_text = format!(
+            "HEAD {} | 304 unchanged (checked {})",
+            short_sha,
+            Utc::now().format("%Y-%m-%d %H:%M UTC")
+        );
+        let _ = storage.set_kv(KV_PUMP_STATUS, &status_text).await;
+        return Ok(());
+    }
     if !resp.status().is_success() {
         anyhow::bail!("GitHub commits HTTP {}", resp.status());
+    }
+    if let Some(etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
+        let _ = storage.set_kv(KV_PUMP_ETAG, etag).await;
     }
     let commits: Vec<GhCommitListItem> = resp.json().await?;
     let Some(latest) = commits.first() else {
@@ -449,8 +474,9 @@ async fn poll_rysk_chain_once(
                     "RYSK WHITELIST UPDATE"
                 };
                 let price_str = match strike_price {
+                    Some(0) => "0 (pricer not configured yet)".to_string(),
                     Some(p) => format!("{} ({:.6} USD @ 1e8)", p, (p as f64) / 1e8),
-                    None => "unavailable / 0".to_string(),
+                    None => "unavailable (RPC error)".to_string(),
                 };
                 let title = if is_non_1e8 {
                     format!(
@@ -569,7 +595,7 @@ async fn poll_rysk_chain_once(
                                 .find(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr))
                                 .map(|(n, _)| *n)
                                 .unwrap_or("Unknown Core");
-                            let is_non_1e8 = price != RYSK_STABLE_PRICE_1E8;
+                            let is_non_1e8 = price > 0 && price != RYSK_STABLE_PRICE_1E8;
                             let tag = if is_non_1e8 {
                                 "CRITICAL RYSK BOUNTY TRIGGER"
                             } else {
@@ -622,10 +648,7 @@ async fn poll_rysk_chain_once(
 }
 
 pub fn is_non_stable_strike_price(price: Option<u128>) -> bool {
-    match price {
-        Some(p) => p != RYSK_STABLE_PRICE_1E8,
-        None => false,
-    }
+    matches!(price, Some(p) if p > 0 && p != RYSK_STABLE_PRICE_1E8)
 }
 
 pub fn decode_product_whitelisted_log(log: &Value) -> Option<DecodedProductWhitelisted> {
@@ -811,7 +834,13 @@ async fn rpc_eth_call(
         "params": [{"to": to, "data": data}, "latest"]
     });
     let resp: Value = http.post(rpc_url).json(&body).send().await?.json().await?;
-    Ok(resp["result"].as_str().unwrap_or("0x").to_string())
+    if let Some(err) = resp.get("error") {
+        anyhow::bail!("eth_call error: {}", err);
+    }
+    resp["result"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("missing eth_call result"))
 }
 
 #[cfg(test)]
@@ -846,6 +875,7 @@ mod tests {
     #[test]
     fn flags_non_1e8_strike_price() {
         assert!(!is_non_stable_strike_price(Some(100_000_000)));
+        assert!(!is_non_stable_strike_price(Some(0)));
         assert!(is_non_stable_strike_price(Some(250_000_000_000))); // e.g. WETH $2500
         assert!(is_non_stable_strike_price(Some(99_000_000)));
         assert!(!is_non_stable_strike_price(None));
