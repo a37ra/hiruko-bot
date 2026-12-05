@@ -27,6 +27,12 @@ const KV_RYSK_STATUS: &str = "rysk_wl_status";
 /// keccak256("ProductWhitelisted(bytes32,address,address,address,bool)")
 pub const TOPIC_PRODUCT_WHITELISTED: &str =
     "0x0f70a67bc35edde2b5599b6d163651e02f760143df04f95b4ef233299531bf21";
+/// keccak256("PricerUpdated(address,address)")
+pub const TOPIC_PRICER_UPDATED: &str =
+    "0xac44f446a94cf337a8403cfa1764d3ab060f166e1e6d0fb2e7ccbb4889ce948d";
+/// keccak256("StablePriceUpdated(address,uint256)")
+pub const TOPIC_STABLE_PRICE_UPDATED: &str =
+    "0x4e5ecd60f0bbcaa2960ee093d3c7a8bf1e265338cae3032cc13adf65e95fa325";
 
 /// 1e8 (8-decimal USD oracle price for stablecoins in Opyn/Rysk Gamma).
 pub const RYSK_STABLE_PRICE_1E8: u128 = 100_000_000;
@@ -95,6 +101,24 @@ pub struct DecodedProductWhitelisted {
     pub is_put: bool,
     pub block_num: u64,
     pub tx_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedOracleEvent {
+    PricerUpdated {
+        oracle_addr: String,
+        asset: String,
+        pricer: String,
+        block_num: u64,
+        tx_hash: String,
+    },
+    StablePriceUpdated {
+        oracle_addr: String,
+        asset: String,
+        price: u128,
+        block_num: u64,
+        tx_hash: String,
+    },
 }
 
 fn build_http_client() -> Client {
@@ -380,11 +404,30 @@ async fn poll_rysk_chain_once(
 
     // Cap catch-up window to 5000 blocks to avoid RPC rate-limit storms after long downtime.
     let mut from = (prev + 1).max(head.saturating_sub(5000));
-    let addresses: Vec<&str> = cfg.whitelists.iter().map(|(_, a)| *a).collect();
+    let wl_addresses: Vec<&str> = cfg.whitelists.iter().map(|(_, a)| *a).collect();
+
+    // Resolve each core's Oracle address dynamically (`Whitelist.addressBook() -> getOracle()`).
+    let mut oracles: Vec<(&'static str, String)> = Vec::new();
+    for (name, wl_addr) in &cfg.whitelists {
+        if let Ok(Some(oracle_addr)) = resolve_rysk_oracle(http, &cfg.rpc_url, wl_addr).await {
+            if !oracles.iter().any(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr)) {
+                oracles.push((*name, oracle_addr));
+            }
+        }
+    }
+    let oracle_addresses: Vec<&str> = oracles.iter().map(|(_, a)| a.as_str()).collect();
 
     while from <= head {
         let to = (from + cfg.max_chunk_blocks - 1).min(head);
-        let logs = rpc_get_logs(http, &cfg.rpc_url, &addresses, TOPIC_PRODUCT_WHITELISTED, from, to).await?;
+        let logs = rpc_get_logs(
+            http,
+            &cfg.rpc_url,
+            &wl_addresses,
+            &[TOPIC_PRODUCT_WHITELISTED],
+            from,
+            to,
+        )
+        .await?;
         for log in &logs {
             if let Some(ev) = decode_product_whitelisted_log(log) {
                 let wl_name = cfg
@@ -448,6 +491,129 @@ async fn poll_rysk_chain_once(
                     .await;
             }
         }
+
+        // Also watch Rysk Oracles for `PricerUpdated` / `StablePriceUpdated` (Scenario 1:
+        // switching an existing USDC/USDT strikeAsset from hardcoded 1e8 to a live feed).
+        if !oracle_addresses.is_empty() {
+            let ologs = rpc_get_logs(
+                http,
+                &cfg.rpc_url,
+                &oracle_addresses,
+                &[TOPIC_PRICER_UPDATED, TOPIC_STABLE_PRICE_UPDATED],
+                from,
+                to,
+            )
+            .await?;
+            for log in &ologs {
+                if let Some(ev) = decode_oracle_event(log) {
+                    match ev {
+                        DecodedOracleEvent::PricerUpdated {
+                            oracle_addr,
+                            asset,
+                            pricer,
+                            block_num,
+                            tx_hash,
+                        } => {
+                            let core_name = oracles
+                                .iter()
+                                .find(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr))
+                                .map(|(n, _)| *n)
+                                .unwrap_or("Unknown Core");
+                            let cur_price = query_oracle_price(http, &cfg.rpc_url, &oracle_addr, &asset)
+                                .await
+                                .ok()
+                                .flatten();
+                            let price_str = match cur_price {
+                                Some(p) => format!("{} ({:.6} USD @ 1e8)", p, (p as f64) / 1e8),
+                                None => "unavailable / 0".to_string(),
+                            };
+                            let details = format!(
+                                "Chain: {}\nCore: {} Oracle ({})\nAsset: {}\nNew Pricer: {}\nCurrent getPrice(asset): {}\nBlock: {}\nTx: {}{}",
+                                cfg.chain_label,
+                                core_name,
+                                oracle_addr,
+                                asset,
+                                pricer,
+                                price_str,
+                                block_num,
+                                cfg.explorer_tx_prefix,
+                                tx_hash
+                            );
+                            info!(
+                                chain = cfg.chain_label,
+                                core = core_name,
+                                asset = %asset,
+                                pricer = %pricer,
+                                "Detected Rysk Oracle PricerUpdated event"
+                            );
+                            let _ = alert_tx
+                                .send(RadarAlert::CustomWatchAlert {
+                                    tag: "RYSK ORACLE PRICER UPDATE".to_string(),
+                                    title: format!(
+                                        "{} Oracle updated pricer for {} (check if strikeAsset switched off 1e8!)",
+                                        core_name, asset
+                                    ),
+                                    details,
+                                })
+                                .await;
+                        }
+                        DecodedOracleEvent::StablePriceUpdated {
+                            oracle_addr,
+                            asset,
+                            price,
+                            block_num,
+                            tx_hash,
+                        } => {
+                            let core_name = oracles
+                                .iter()
+                                .find(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr))
+                                .map(|(n, _)| *n)
+                                .unwrap_or("Unknown Core");
+                            let is_non_1e8 = price != RYSK_STABLE_PRICE_1E8;
+                            let tag = if is_non_1e8 {
+                                "CRITICAL RYSK BOUNTY TRIGGER"
+                            } else {
+                                "RYSK ORACLE STABLE PRICE"
+                            };
+                            let details = format!(
+                                "Chain: {}\nCore: {} Oracle ({})\nAsset: {}\nNew Stable Price: {} ({:.6} USD @ 1e8)\nBlock: {}\nTx: {}{}",
+                                cfg.chain_label,
+                                core_name,
+                                oracle_addr,
+                                asset,
+                                price,
+                                (price as f64) / 1e8,
+                                block_num,
+                                cfg.explorer_tx_prefix,
+                                tx_hash
+                            );
+                            info!(
+                                chain = cfg.chain_label,
+                                core = core_name,
+                                asset = %asset,
+                                price,
+                                is_non_1e8,
+                                "Detected Rysk Oracle StablePriceUpdated event"
+                            );
+                            let _ = alert_tx
+                                .send(RadarAlert::CustomWatchAlert {
+                                    tag: tag.to_string(),
+                                    title: if is_non_1e8 {
+                                        format!(
+                                            "{} Oracle set NON-1e8 StablePrice for {}! (ControllerLogic vs MarginCalculator desync)",
+                                            core_name, asset
+                                        )
+                                    } else {
+                                        format!("{} Oracle StablePriceUpdated for {} (1e8)", core_name, asset)
+                                    },
+                                    details,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
         from = to + 1;
     }
 
@@ -501,29 +667,92 @@ pub fn decode_product_whitelisted_log(log: &Value) -> Option<DecodedProductWhite
     })
 }
 
-async fn query_rysk_strike_price(
+async fn resolve_rysk_oracle(
     http: &Client,
     rpc_url: &str,
     whitelist: &str,
-    strike_asset: &str,
-) -> anyhow::Result<Option<u128>> {
+) -> anyhow::Result<Option<String>> {
     let ab_word = rpc_eth_call(http, rpc_url, whitelist, SEL_ADDRESS_BOOK).await?;
     let Some(address_book) = parse_address_from_word(&ab_word) else {
         return Ok(None);
     };
     let oracle_word = rpc_eth_call(http, rpc_url, &address_book, SEL_GET_ORACLE).await?;
-    let Some(oracle) = parse_address_from_word(&oracle_word) else {
-        return Ok(None);
-    };
-    let clean_strike = strike_asset.strip_prefix("0x").unwrap_or(strike_asset);
-    let call_data = format!("{}000000000000000000000000{}", SEL_GET_PRICE, clean_strike);
-    let price_word = rpc_eth_call(http, rpc_url, &oracle, &call_data).await?;
+    Ok(parse_address_from_word(&oracle_word))
+}
+
+async fn query_oracle_price(
+    http: &Client,
+    rpc_url: &str,
+    oracle: &str,
+    asset: &str,
+) -> anyhow::Result<Option<u128>> {
+    let clean_asset = asset.strip_prefix("0x").unwrap_or(asset);
+    let call_data = format!("{}000000000000000000000000{}", SEL_GET_PRICE, clean_asset);
+    let price_word = rpc_eth_call(http, rpc_url, oracle, &call_data).await?;
     let clean_price = price_word.trim().strip_prefix("0x").unwrap_or(price_word.trim());
     if clean_price.len() < 64 {
         return Ok(None);
     }
     let low_128 = &clean_price[clean_price.len() - 32..];
     Ok(u128::from_str_radix(low_128, 16).ok())
+}
+
+async fn query_rysk_strike_price(
+    http: &Client,
+    rpc_url: &str,
+    whitelist: &str,
+    strike_asset: &str,
+) -> anyhow::Result<Option<u128>> {
+    let Some(oracle) = resolve_rysk_oracle(http, rpc_url, whitelist).await? else {
+        return Ok(None);
+    };
+    query_oracle_price(http, rpc_url, &oracle, strike_asset).await
+}
+
+pub fn decode_oracle_event(log: &Value) -> Option<DecodedOracleEvent> {
+    let oracle_addr = log["address"].as_str()?.to_ascii_lowercase();
+    let topics = log["topics"].as_array()?;
+    let t0 = topics.first()?.as_str()?;
+    let block_num = log["blockNumber"]
+        .as_str()
+        .and_then(|h| u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).ok())
+        .unwrap_or(0);
+    let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
+
+    if t0.eq_ignore_ascii_case(TOPIC_PRICER_UPDATED) {
+        if topics.len() < 3 {
+            return None;
+        }
+        let asset = parse_address_from_word(topics[1].as_str()?)?;
+        let pricer = parse_address_from_word(topics[2].as_str()?)?;
+        Some(DecodedOracleEvent::PricerUpdated {
+            oracle_addr,
+            asset,
+            pricer,
+            block_num,
+            tx_hash,
+        })
+    } else if t0.eq_ignore_ascii_case(TOPIC_STABLE_PRICE_UPDATED) {
+        if topics.len() < 2 {
+            return None;
+        }
+        let asset = parse_address_from_word(topics[1].as_str()?)?;
+        let data = log["data"].as_str().unwrap_or("0x");
+        let clean = data.trim().strip_prefix("0x").unwrap_or(data.trim());
+        if clean.len() < 64 {
+            return None;
+        }
+        let price = u128::from_str_radix(&clean[32..64], 16).ok()?;
+        Some(DecodedOracleEvent::StablePriceUpdated {
+            oracle_addr,
+            asset,
+            price,
+            block_num,
+            tx_hash,
+        })
+    } else {
+        None
+    }
 }
 
 async fn rpc_block_number(http: &Client, rpc_url: &str) -> anyhow::Result<u64> {
@@ -547,7 +776,7 @@ async fn rpc_get_logs(
     http: &Client,
     rpc_url: &str,
     addresses: &[&str],
-    topic0: &str,
+    topic0_any: &[&str],
     from_block: u64,
     to_block: u64,
 ) -> anyhow::Result<Vec<Value>> {
@@ -557,7 +786,7 @@ async fn rpc_get_logs(
         "method": "eth_getLogs",
         "params": [{
             "address": addresses,
-            "topics": [topic0],
+            "topics": [topic0_any],
             "fromBlock": format!("0x{:x}", from_block),
             "toBlock": format!("0x{:x}", to_block),
         }]
@@ -647,5 +876,52 @@ mod tests {
         assert!(title.contains("abcdef1"));
         assert!(body.contains("idl/pump_amm.json (+42/-5)"));
         assert!(body.contains("buy_v4"));
+    }
+
+    #[test]
+    fn decodes_oracle_pricer_and_stable_price_events() {
+        let pricer_log = json!({
+            "address": "0x1111111111111111111111111111111111111111",
+            "topics": [
+                TOPIC_PRICER_UPDATED,
+                "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+                "0x0000000000000000000000002222222222222222222222222222222222222222"
+            ],
+            "data": "0x",
+            "blockNumber": "0x20",
+            "transactionHash": "0xdef"
+        });
+        assert_eq!(
+            decode_oracle_event(&pricer_log),
+            Some(DecodedOracleEvent::PricerUpdated {
+                oracle_addr: "0x1111111111111111111111111111111111111111".to_string(),
+                asset: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".to_string(),
+                pricer: "0x2222222222222222222222222222222222222222".to_string(),
+                block_num: 32,
+                tx_hash: "0xdef".to_string(),
+            })
+        );
+
+        // 0x05f5e100 = 100_000_000 (1e8); 0x0bebc200 = 200_000_000 (2e8)
+        let stable_log = json!({
+            "address": "0x1111111111111111111111111111111111111111",
+            "topics": [
+                TOPIC_STABLE_PRICE_UPDATED,
+                "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ],
+            "data": "0x000000000000000000000000000000000000000000000000000000000bebc200",
+            "blockNumber": "0x21",
+            "transactionHash": "0xghi"
+        });
+        assert_eq!(
+            decode_oracle_event(&stable_log),
+            Some(DecodedOracleEvent::StablePriceUpdated {
+                oracle_addr: "0x1111111111111111111111111111111111111111".to_string(),
+                asset: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".to_string(),
+                price: 200_000_000,
+                block_num: 33,
+                tx_hash: "0xghi".to_string(),
+            })
+        );
     }
 }
