@@ -70,6 +70,7 @@ struct RyskChainConfig {
     chain_label: &'static str,
     kv_block_key: &'static str,
     rpc_url: String,
+    fallback_rpc_urls: Vec<String>,
     explorer_tx_prefix: &'static str,
     max_chunk_blocks: u64,
     whitelists: Vec<(&'static str, &'static str)>,
@@ -382,6 +383,7 @@ pub fn spawn_rysk_whitelist_watcher(storage: Storage, alert_tx: mpsc::Sender<Rad
                 chain_label: "Ethereum",
                 kv_block_key: "rysk_wl_last_block_eth",
                 rpc_url: Chain::Ethereum.rpc_url(),
+                fallback_rpc_urls: vec!["https://eth.merkle.io".to_string()],
                 explorer_tx_prefix: "https://etherscan.io/tx/",
                 max_chunk_blocks: 2000,
                 whitelists: vec![
@@ -393,6 +395,11 @@ pub fn spawn_rysk_whitelist_watcher(storage: Storage, alert_tx: mpsc::Sender<Rad
                 chain_label: "HyperEVM",
                 kv_block_key: "rysk_wl_last_block_hyperevm",
                 rpc_url: hyperevm_rpc,
+                fallback_rpc_urls: vec![
+                    "https://rpc.hyperlend.finance".to_string(),
+                    "https://hyperliquid-json-rpc.stakely.io".to_string(),
+                    "https://rpc.purroofgroup.com".to_string(),
+                ],
                 explorer_tx_prefix: "https://hyperevmscan.io/tx/",
                 max_chunk_blocks: 500,
                 whitelists: vec![
@@ -432,7 +439,15 @@ async fn poll_rysk_chain_once(
     storage: &Storage,
     alert_tx: &mpsc::Sender<RadarAlert>,
 ) -> anyhow::Result<u64> {
-    let head = rpc_block_number(http, &cfg.rpc_url).await?;
+    let mut all_rpcs: Vec<&str> = Vec::with_capacity(1 + cfg.fallback_rpc_urls.len());
+    all_rpcs.push(cfg.rpc_url.as_str());
+    for u in &cfg.fallback_rpc_urls {
+        if !u.eq_ignore_ascii_case(&cfg.rpc_url) {
+            all_rpcs.push(u.as_str());
+        }
+    }
+
+    let head = rpc_block_number_with_fallback(http, &all_rpcs).await?;
     let last_block = storage
         .get_kv(cfg.kv_block_key)
         .await
@@ -457,21 +472,41 @@ async fn poll_rysk_chain_once(
     // Resolve each core's Oracle address dynamically (`Whitelist.addressBook() -> getOracle()`).
     let mut oracles: Vec<(&'static str, String)> = Vec::new();
     for (name, wl_addr) in &cfg.whitelists {
-        if let Ok(Some(oracle_addr)) = resolve_rysk_oracle(http, &cfg.rpc_url, wl_addr).await {
-            if !oracles.iter().any(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr)) {
-                oracles.push((*name, oracle_addr));
+        for &rpc in &all_rpcs {
+            if let Ok(Some(oracle_addr)) = resolve_rysk_oracle(http, rpc, wl_addr).await {
+                if !oracles.iter().any(|(_, a)| a.eq_ignore_ascii_case(&oracle_addr)) {
+                    oracles.push((*name, oracle_addr));
+                }
+                break;
             }
         }
     }
-    let oracle_addresses: Vec<&str> = oracles.iter().map(|(_, a)| a.as_str()).collect();
+
+    // Combine Whitelist + Oracle addresses into a single `eth_getLogs` call per chunk
+    // to halve RPC pressure on rate-limited endpoints like HyperEVM.
+    let mut combined_addresses: Vec<&str> = wl_addresses.clone();
+    for (_, oa) in &oracles {
+        if !combined_addresses.iter().any(|a| a.eq_ignore_ascii_case(oa)) {
+            combined_addresses.push(oa.as_str());
+        }
+    }
+    let combined_topics: &[&str] = if oracles.is_empty() {
+        &[TOPIC_PRODUCT_WHITELISTED]
+    } else {
+        &[
+            TOPIC_PRODUCT_WHITELISTED,
+            TOPIC_PRICER_UPDATED,
+            TOPIC_STABLE_PRICE_UPDATED,
+        ]
+    };
 
     while from <= head {
         let to = (from + cfg.max_chunk_blocks - 1).min(head);
-        let logs = rpc_get_logs(
+        let logs = rpc_get_logs_with_fallback(
             http,
-            &cfg.rpc_url,
-            &wl_addresses,
-            &[TOPIC_PRODUCT_WHITELISTED],
+            &all_rpcs,
+            &combined_addresses,
+            combined_topics,
             from,
             to,
         )
@@ -538,24 +573,8 @@ async fn poll_rysk_chain_once(
                         details,
                     })
                     .await;
-            }
-        }
-
-        // Also watch Rysk Oracles for `PricerUpdated` / `StablePriceUpdated` (Scenario 1:
-        // switching an existing USDC/USDT strikeAsset from hardcoded 1e8 to a live feed).
-        if !oracle_addresses.is_empty() {
-            let ologs = rpc_get_logs(
-                http,
-                &cfg.rpc_url,
-                &oracle_addresses,
-                &[TOPIC_PRICER_UPDATED, TOPIC_STABLE_PRICE_UPDATED],
-                from,
-                to,
-            )
-            .await?;
-            for log in &ologs {
-                if let Some(ev) = decode_oracle_event(log) {
-                    match ev {
+            } else if let Some(ev) = decode_oracle_event(log) {
+                match ev {
                         DecodedOracleEvent::PricerUpdated {
                             oracle_addr,
                             asset,
@@ -658,15 +677,18 @@ async fn poll_rysk_chain_once(
                                     details,
                                 })
                                 .await;
-                        }
                     }
                 }
             }
         }
+        // Persist progress after every successful chunk so partial rate-limits never loop.
+        let _ = storage.set_kv(cfg.kv_block_key, &to.to_string()).await;
         from = to + 1;
+        if from <= head {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
     }
 
-    let _ = storage.set_kv(cfg.kv_block_key, &head.to_string()).await;
     Ok(head)
 }
 
@@ -799,6 +821,35 @@ pub fn decode_oracle_event(log: &Value) -> Option<DecodedOracleEvent> {
     } else {
         None
     }
+}
+
+async fn rpc_block_number_with_fallback(http: &Client, rpc_urls: &[&str]) -> anyhow::Result<u64> {
+    let mut last_err = anyhow::anyhow!("no RPC URLs configured");
+    for &url in rpc_urls {
+        match rpc_block_number(http, url).await {
+            Ok(bn) => return Ok(bn),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn rpc_get_logs_with_fallback(
+    http: &Client,
+    rpc_urls: &[&str],
+    addresses: &[&str],
+    topic0_any: &[&str],
+    from_block: u64,
+    to_block: u64,
+) -> anyhow::Result<Vec<Value>> {
+    let mut last_err = anyhow::anyhow!("no RPC URLs configured");
+    for &url in rpc_urls {
+        match rpc_get_logs(http, url, addresses, topic0_any, from_block, to_block).await {
+            Ok(logs) => return Ok(logs),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 async fn rpc_block_number(http: &Client, rpc_url: &str) -> anyhow::Result<u64> {
