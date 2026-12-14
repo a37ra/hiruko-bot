@@ -1,8 +1,10 @@
 //! Lightweight custom bounty watchers wired directly into Hiruko's Telegram alert pipeline:
 //! 1. Pump.fun `pump-fun/pump-public-docs` GitHub commit & IDL watcher (5-min polling).
-//! 2. Rysk Finance `Whitelist` (`ProductWhitelisted`) watcher across Ethereum & HyperEVM
-//!    with automatic on-chain `Oracle.getPrice(strikeAsset)` check for the latent `!= 1e8`
-//!    `ControllerLogic` vs `MarginCalculator` desync.
+//! 2. Rysk Finance `Whitelist` (`ProductWhitelisted`) & `Oracle` (`PricerUpdated` / `StablePriceUpdated`)
+//!    watcher across Ethereum & HyperEVM with automatic on-chain `Oracle.getPrice(strikeAsset)` check.
+//! 3. SparkRewards (`0xf944...ef41` Optimism + `0xbaf2...5122` Ethereum) watcher for
+//!    `MerkleRootUpdated`, `EpochIsClosed`, `WalletUpdated`, and large legitimate token inflows
+//!    into the Spark Rewards wallet (`0xF649...3a83`).
 
 use chrono::Utc;
 use hiruko_common::{Chain, RadarAlert};
@@ -24,6 +26,27 @@ const KV_PUMP_LAST_SHA: &str = "pump_public_docs_last_sha";
 const KV_PUMP_ETAG: &str = "pump_public_docs_etag";
 const KV_PUMP_STATUS: &str = "pump_docs_status";
 const KV_RYSK_STATUS: &str = "rysk_wl_status";
+const KV_SPARK_STATUS: &str = "spark_rewards_status";
+
+/// SparkRewards contract & wallet addresses (Optimism + Ethereum).
+pub const SPARK_REWARDS_OP: &str = "0xf94473bf6ef648638a7b1eeef354fe440721ef41";
+pub const SPARK_REWARDS_ETH: &str = "0xbaf21a27622db71041bd336a573ddedc8eb65122";
+pub const SPARK_REWARDS_WALLET: &str = "0xf649956f43825d4d7295a50eddbe1edc814a3a83";
+const SPARK_REWARDS_WALLET_TOPIC: &str =
+    "0x000000000000000000000000f649956f43825d4d7295a50eddbe1edc814a3a83";
+
+/// keccak256("MerkleRootUpdated(bytes32,bytes32)")
+pub const TOPIC_SPARK_MERKLE_ROOT_UPDATED: &str =
+    "0xfd69edeceaf1d6832d935be1fba54ca93bf17e71520c6c9ffc08d6e9529f8757";
+/// keccak256("EpochIsClosed(uint256,bool)")
+pub const TOPIC_SPARK_EPOCH_CLOSED: &str =
+    "0x4c83c06aed4ec2c7d9fad9066705dd32963b7846d63daa3283fe6ba6d2314566";
+/// keccak256("WalletUpdated(address,address)")
+pub const TOPIC_SPARK_WALLET_UPDATED: &str =
+    "0x0f37c6733428a3a65d46b7f1853a5ce4bfa3cf92d25322507a50bf23a0b5a0a8";
+/// keccak256("Transfer(address,address,uint256)")
+pub const TOPIC_ERC20_TRANSFER: &str =
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 /// keccak256("ProductWhitelisted(bytes32,address,address,address,bool)")
 pub const TOPIC_PRODUCT_WHITELISTED: &str =
@@ -843,6 +866,539 @@ async fn rpc_eth_call(
         .ok_or_else(|| anyhow::anyhow!("missing eth_call result"))
 }
 
+// ============================================================================
+// 3. SparkRewards (`MerkleRootUpdated` / `EpochIsClosed` / `WalletUpdated`)
+//    + Spark Rewards Wallet (`0xF649...3a83`) Large Inflow Watcher
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct SparkWatchedToken {
+    symbol: &'static str,
+    address: &'static str,
+    decimals: u32,
+    min_whole_amount: u128,
+}
+
+#[derive(Debug, Clone)]
+struct SparkChainConfig {
+    chain_label: &'static str,
+    kv_block_key: &'static str,
+    rpc_url: String,
+    explorer_tx_prefix: &'static str,
+    explorer_addr_prefix: &'static str,
+    rewards_contract: &'static str,
+    wallet_address: &'static str,
+    max_chunk_blocks: u64,
+    watched_tokens: &'static [SparkWatchedToken],
+}
+
+const SPARK_OP_TOKENS: &[SparkWatchedToken] = &[
+    SparkWatchedToken {
+        symbol: "OP",
+        address: "0x4200000000000000000000000000000000000042",
+        decimals: 18,
+        min_whole_amount: 1_000,
+    },
+    SparkWatchedToken {
+        symbol: "USDC",
+        address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85",
+        decimals: 6,
+        min_whole_amount: 5_000,
+    },
+    SparkWatchedToken {
+        symbol: "USDT",
+        address: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58",
+        decimals: 6,
+        min_whole_amount: 5_000,
+    },
+    SparkWatchedToken {
+        symbol: "WETH",
+        address: "0x4200000000000000000000000000000000000006",
+        decimals: 18,
+        min_whole_amount: 2,
+    },
+];
+
+const SPARK_ETH_TOKENS: &[SparkWatchedToken] = &[
+    SparkWatchedToken {
+        symbol: "RED",
+        address: "0xc43c6bfeda065fe2c4c11765bf838789bd0bb5de",
+        decimals: 18,
+        min_whole_amount: 1_000,
+    },
+    SparkWatchedToken {
+        symbol: "SPK",
+        address: "0xc20059e0317de91738d13af027dfc4a50781b066",
+        decimals: 18,
+        min_whole_amount: 1_000,
+    },
+    SparkWatchedToken {
+        symbol: "USDS",
+        address: "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+        decimals: 18,
+        min_whole_amount: 5_000,
+    },
+    SparkWatchedToken {
+        symbol: "USDC",
+        address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        decimals: 6,
+        min_whole_amount: 5_000,
+    },
+    SparkWatchedToken {
+        symbol: "USDT",
+        address: "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        decimals: 6,
+        min_whole_amount: 5_000,
+    },
+    SparkWatchedToken {
+        symbol: "WETH",
+        address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        decimals: 18,
+        min_whole_amount: 2,
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedSparkEvent {
+    MerkleRootUpdated {
+        old_root: String,
+        new_root: String,
+        block_num: u64,
+        tx_hash: String,
+    },
+    EpochIsClosed {
+        epoch: u128,
+        is_closed: bool,
+        block_num: u64,
+        tx_hash: String,
+    },
+    WalletUpdated {
+        old_wallet: String,
+        new_wallet: String,
+        block_num: u64,
+        tx_hash: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedSparkInflow {
+    pub token_symbol: &'static str,
+    pub token_addr: String,
+    pub from: String,
+    pub whole_amount: u128,
+    pub block_num: u64,
+    pub tx_hash: String,
+}
+
+fn spark_chain_configs() -> Vec<SparkChainConfig> {
+    vec![
+        SparkChainConfig {
+            chain_label: "Optimism",
+            kv_block_key: "spark_rw_last_block_op",
+            rpc_url: Chain::Optimism.rpc_url(),
+            explorer_tx_prefix: "https://optimistic.etherscan.io/tx/",
+            explorer_addr_prefix: "https://optimistic.etherscan.io/address/",
+            rewards_contract: SPARK_REWARDS_OP,
+            wallet_address: SPARK_REWARDS_WALLET,
+            max_chunk_blocks: 2_000,
+            watched_tokens: SPARK_OP_TOKENS,
+        },
+        SparkChainConfig {
+            chain_label: "Ethereum",
+            kv_block_key: "spark_rw_last_block_eth",
+            rpc_url: Chain::Ethereum.rpc_url(),
+            explorer_tx_prefix: "https://etherscan.io/tx/",
+            explorer_addr_prefix: "https://etherscan.io/address/",
+            rewards_contract: SPARK_REWARDS_ETH,
+            wallet_address: SPARK_REWARDS_WALLET,
+            max_chunk_blocks: 2_000,
+            watched_tokens: SPARK_ETH_TOKENS,
+        },
+    ]
+}
+
+pub fn spawn_spark_rewards_watcher(storage: Storage, alert_tx: mpsc::Sender<RadarAlert>) {
+    let poll_secs: u64 = std::env::var("HIRUKO_SPARK_POLL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+
+    let http = Client::builder()
+        .user_agent("Mozilla/5.0 HirukoRadar/0.2")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_default();
+
+    let chains = spark_chain_configs();
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
+        loop {
+            tick.tick().await;
+            let mut lines = Vec::new();
+            for cfg in &chains {
+                match poll_spark_chain_once(&http, cfg, &storage, &alert_tx).await {
+                    Ok(head) => {
+                        lines.push(format!(
+                            "{}: head {} (rewards {} + wallet {})",
+                            cfg.chain_label,
+                            head,
+                            &cfg.rewards_contract[..10],
+                            &cfg.wallet_address[..10]
+                        ));
+                    }
+                    Err(e) => {
+                        warn!(chain = cfg.chain_label, error = %e, "SparkRewards watcher poll failed");
+                        lines.push(format!("{}: error ({})", cfg.chain_label, e));
+                    }
+                }
+            }
+            let status = format!(
+                "{} | checked {}",
+                lines.join(" | "),
+                Utc::now().format("%H:%M UTC")
+            );
+            let _ = storage.set_kv(KV_SPARK_STATUS, &status).await;
+        }
+    });
+}
+
+async fn poll_spark_chain_once(
+    http: &Client,
+    cfg: &SparkChainConfig,
+    storage: &Storage,
+    alert_tx: &mpsc::Sender<RadarAlert>,
+) -> anyhow::Result<u64> {
+    let head = rpc_block_number(http, &cfg.rpc_url).await?;
+    let last_saved: Option<u64> = storage
+        .get_kv(cfg.kv_block_key)
+        .await?
+        .and_then(|s| s.parse().ok());
+
+    let Some(last_block) = last_saved else {
+        // Seed baseline on first boot without historical spam.
+        let _ = storage.set_kv(cfg.kv_block_key, &head.to_string()).await;
+        info!(
+            chain = cfg.chain_label,
+            head,
+            rewards = cfg.rewards_contract,
+            wallet = cfg.wallet_address,
+            "SparkRewards watcher seeded baseline block"
+        );
+        return Ok(head);
+    };
+
+    if head <= last_block {
+        return Ok(head);
+    }
+
+    let token_addrs: Vec<&str> = cfg.watched_tokens.iter().map(|t| t.address).collect();
+
+    let mut from = last_block + 1;
+    while from <= head {
+        let to = (from + cfg.max_chunk_blocks - 1).min(head);
+
+        // 1. Poll SparkRewards admin/root events.
+        let logs = rpc_get_logs(
+            http,
+            &cfg.rpc_url,
+            &[cfg.rewards_contract],
+            &[
+                TOPIC_SPARK_MERKLE_ROOT_UPDATED,
+                TOPIC_SPARK_EPOCH_CLOSED,
+                TOPIC_SPARK_WALLET_UPDATED,
+            ],
+            from,
+            to,
+        )
+        .await?;
+
+        for log in &logs {
+            if let Some(ev) = decode_spark_event(log) {
+                match ev {
+                    DecodedSparkEvent::MerkleRootUpdated {
+                        old_root,
+                        new_root,
+                        block_num,
+                        tx_hash,
+                    } => {
+                        let details = format!(
+                            "Chain: {}\nContract: {}{}\nOld Root: {}\nNew Root: {}\nBlock: {}\nTx: {}{}\nAction: Check new Merkle tree leaves for non-EOA / PoolManager / Morpho / Vault targets!",
+                            cfg.chain_label,
+                            cfg.explorer_addr_prefix,
+                            cfg.rewards_contract,
+                            old_root,
+                            new_root,
+                            block_num,
+                            cfg.explorer_tx_prefix,
+                            tx_hash
+                        );
+                        info!(
+                            chain = cfg.chain_label,
+                            new_root = %new_root,
+                            block = block_num,
+                            "Detected SparkRewards MerkleRootUpdated"
+                        );
+                        let _ = alert_tx
+                            .send(RadarAlert::CustomWatchAlert {
+                                tag: "SPARK MERKLE ROOT UPDATED".to_string(),
+                                title: format!(
+                                    "SparkRewards ({}) set new Merkle root at block {}",
+                                    cfg.chain_label, block_num
+                                ),
+                                details,
+                            })
+                            .await;
+                    }
+                    DecodedSparkEvent::EpochIsClosed {
+                        epoch,
+                        is_closed,
+                        block_num,
+                        tx_hash,
+                    } => {
+                        let state = if is_closed { "CLOSED" } else { "OPENED" };
+                        let details = format!(
+                            "Chain: {}\nContract: {}{}\nEpoch: {}\nStatus: {}\nBlock: {}\nTx: {}{}",
+                            cfg.chain_label,
+                            cfg.explorer_addr_prefix,
+                            cfg.rewards_contract,
+                            epoch,
+                            state,
+                            block_num,
+                            cfg.explorer_tx_prefix,
+                            tx_hash
+                        );
+                        let _ = alert_tx
+                            .send(RadarAlert::CustomWatchAlert {
+                                tag: "SPARK EPOCH UPDATE".to_string(),
+                                title: format!(
+                                    "SparkRewards ({}) epoch {} -> {}",
+                                    cfg.chain_label, epoch, state
+                                ),
+                                details,
+                            })
+                            .await;
+                    }
+                    DecodedSparkEvent::WalletUpdated {
+                        old_wallet,
+                        new_wallet,
+                        block_num,
+                        tx_hash,
+                    } => {
+                        let details = format!(
+                            "Chain: {}\nContract: {}{}\nOld Wallet: {}\nNew Wallet: {}\nBlock: {}\nTx: {}{}",
+                            cfg.chain_label,
+                            cfg.explorer_addr_prefix,
+                            cfg.rewards_contract,
+                            old_wallet,
+                            new_wallet,
+                            block_num,
+                            cfg.explorer_tx_prefix,
+                            tx_hash
+                        );
+                        let _ = alert_tx
+                            .send(RadarAlert::CustomWatchAlert {
+                                tag: "SPARK WALLET UPDATED".to_string(),
+                                title: format!(
+                                    "SparkRewards ({}) switched rewards wallet",
+                                    cfg.chain_label
+                                ),
+                                details,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // 2. Poll incoming ERC-20 Transfers of known legitimate tokens into Spark Rewards wallet.
+        let inflow_logs = rpc_get_transfer_logs_to(
+            http,
+            &cfg.rpc_url,
+            &token_addrs,
+            SPARK_REWARDS_WALLET_TOPIC,
+            from,
+            to,
+        )
+        .await?;
+
+        for log in &inflow_logs {
+            if let Some(inflow) = decode_spark_wallet_inflow(log, cfg.watched_tokens) {
+                let details = format!(
+                    "Chain: {}\nWallet: {}{}\nToken: {} ({})\nAmount: ~{} {}\nFrom: {}\nBlock: {}\nTx: {}{}",
+                    cfg.chain_label,
+                    cfg.explorer_addr_prefix,
+                    cfg.wallet_address,
+                    inflow.token_symbol,
+                    inflow.token_addr,
+                    inflow.whole_amount,
+                    inflow.token_symbol,
+                    inflow.from,
+                    inflow.block_num,
+                    cfg.explorer_tx_prefix,
+                    inflow.tx_hash
+                );
+                info!(
+                    chain = cfg.chain_label,
+                    token = inflow.token_symbol,
+                    amount = inflow.whole_amount,
+                    "Detected large Spark Rewards wallet inflow"
+                );
+                let _ = alert_tx
+                    .send(RadarAlert::CustomWatchAlert {
+                        tag: "SPARK WALLET INFLOW".to_string(),
+                        title: format!(
+                            "Spark Rewards wallet ({}) received ~{} {}",
+                            cfg.chain_label, inflow.whole_amount, inflow.token_symbol
+                        ),
+                        details,
+                    })
+                    .await;
+            }
+        }
+
+        from = to + 1;
+    }
+
+    let _ = storage.set_kv(cfg.kv_block_key, &head.to_string()).await;
+    Ok(head)
+}
+
+async fn rpc_get_transfer_logs_to(
+    http: &Client,
+    rpc_url: &str,
+    token_addresses: &[&str],
+    to_topic: &str,
+    from_block: u64,
+    to_block: u64,
+) -> anyhow::Result<Vec<Value>> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getLogs",
+        "params": [{
+            "address": token_addresses,
+            "topics": [TOPIC_ERC20_TRANSFER, Value::Null, to_topic],
+            "fromBlock": format!("0x{:x}", from_block),
+            "toBlock": format!("0x{:x}", to_block),
+        }]
+    });
+    let resp: Value = http.post(rpc_url).json(&body).send().await?.json().await?;
+    if let Some(err) = resp.get("error") {
+        anyhow::bail!("eth_getLogs transfer inflow error: {}", err);
+    }
+    Ok(resp["result"].as_array().cloned().unwrap_or_default())
+}
+
+pub fn decode_spark_event(log: &Value) -> Option<DecodedSparkEvent> {
+    let topics = log["topics"].as_array()?;
+    let t0 = topics.first()?.as_str()?;
+    let block_num = log["blockNumber"]
+        .as_str()
+        .and_then(|h| u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).ok())
+        .unwrap_or(0);
+    let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
+    let data = log["data"].as_str().unwrap_or("0x");
+    let clean = data.trim().strip_prefix("0x").unwrap_or(data.trim());
+
+    if t0.eq_ignore_ascii_case(TOPIC_SPARK_MERKLE_ROOT_UPDATED) {
+        if clean.len() < 128 {
+            return None;
+        }
+        let old_root = format!("0x{}", &clean[0..64].to_ascii_lowercase());
+        let new_root = format!("0x{}", &clean[64..128].to_ascii_lowercase());
+        Some(DecodedSparkEvent::MerkleRootUpdated {
+            old_root,
+            new_root,
+            block_num,
+            tx_hash,
+        })
+    } else if t0.eq_ignore_ascii_case(TOPIC_SPARK_EPOCH_CLOSED) {
+        if topics.len() < 2 || clean.len() < 64 {
+            return None;
+        }
+        let ep_hex = topics[1].as_str()?;
+        let ep_clean = ep_hex.trim().strip_prefix("0x").unwrap_or(ep_hex.trim());
+        let ep_low = if ep_clean.len() >= 32 {
+            &ep_clean[ep_clean.len() - 32..]
+        } else {
+            ep_clean
+        };
+        let epoch = u128::from_str_radix(ep_low, 16).ok()?;
+        let is_closed = clean[0..64].chars().any(|c| c != '0');
+        Some(DecodedSparkEvent::EpochIsClosed {
+            epoch,
+            is_closed,
+            block_num,
+            tx_hash,
+        })
+    } else if t0.eq_ignore_ascii_case(TOPIC_SPARK_WALLET_UPDATED) {
+        if topics.len() < 3 {
+            return None;
+        }
+        let old_wallet = parse_address_from_word(topics[1].as_str()?)?;
+        let new_wallet = parse_address_from_word(topics[2].as_str()?)?;
+        Some(DecodedSparkEvent::WalletUpdated {
+            old_wallet,
+            new_wallet,
+            block_num,
+            tx_hash,
+        })
+    } else {
+        None
+    }
+}
+
+fn decode_spark_wallet_inflow(
+    log: &Value,
+    watched_tokens: &[SparkWatchedToken],
+) -> Option<DecodedSparkInflow> {
+    let token_addr = log["address"].as_str()?.to_ascii_lowercase();
+    let tok = watched_tokens
+        .iter()
+        .find(|t| t.address.eq_ignore_ascii_case(&token_addr))?;
+    let topics = log["topics"].as_array()?;
+    if topics.len() < 3 {
+        return None;
+    }
+    if !topics[0].as_str()?.eq_ignore_ascii_case(TOPIC_ERC20_TRANSFER) {
+        return None;
+    }
+    let from = parse_address_from_word(topics[1].as_str()?)?;
+    let data = log["data"].as_str().unwrap_or("0x0");
+    let clean = data
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(data.trim())
+        .trim_start_matches('0');
+    let raw_amount = if clean.is_empty() {
+        0u128
+    } else if clean.len() > 32 {
+        u128::MAX
+    } else {
+        u128::from_str_radix(clean, 16).unwrap_or(0)
+    };
+    let scale = 10u128.saturating_pow(tok.decimals).max(1);
+    let whole_amount = raw_amount / scale;
+    if whole_amount < tok.min_whole_amount {
+        return None;
+    }
+    let block_num = log["blockNumber"]
+        .as_str()
+        .and_then(|h| u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).ok())
+        .unwrap_or(0);
+    let tx_hash = log["transactionHash"].as_str().unwrap_or("").to_string();
+
+    Some(DecodedSparkInflow {
+        token_symbol: tok.symbol,
+        token_addr,
+        from,
+        whole_amount,
+        block_num,
+        tx_hash,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,5 +1509,56 @@ mod tests {
                 tx_hash: "0xghi".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn decodes_spark_merkle_root_and_filters_wallet_inflow() {
+        let root_log = json!({
+            "address": SPARK_REWARDS_OP,
+            "topics": [TOPIC_SPARK_MERKLE_ROOT_UPDATED],
+            "data": "0x11111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222",
+            "blockNumber": "0x100",
+            "transactionHash": "0xsparktx"
+        });
+        assert_eq!(
+            decode_spark_event(&root_log),
+            Some(DecodedSparkEvent::MerkleRootUpdated {
+                old_root: "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                new_root: "0x2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+                block_num: 256,
+                tx_hash: "0xsparktx".to_string(),
+            })
+        );
+
+        // 500 OP (below 1,000 OP threshold) -> filtered out
+        let dust_op = json!({
+            "address": "0x4200000000000000000000000000000000000042",
+            "topics": [
+                TOPIC_ERC20_TRANSFER,
+                "0x0000000000000000000000001111111111111111111111111111111111111111",
+                SPARK_REWARDS_WALLET_TOPIC
+            ],
+            "data": "0x00000000000000000000000000000000000000000000001b1ae4d6e2ef500000",
+            "blockNumber": "0x101",
+            "transactionHash": "0xdust"
+        });
+        assert_eq!(decode_spark_wallet_inflow(&dust_op, SPARK_OP_TOKENS), None);
+
+        // 50,000 OP (0xa968163f0a57b4000000) -> accepted
+        let big_op = json!({
+            "address": "0x4200000000000000000000000000000000000042",
+            "topics": [
+                TOPIC_ERC20_TRANSFER,
+                "0x0000000000000000000000001111111111111111111111111111111111111111",
+                SPARK_REWARDS_WALLET_TOPIC
+            ],
+            "data": "0x000000000000000000000000000000000000000000000a968163f0a57b400000",
+            "blockNumber": "0x102",
+            "transactionHash": "0xbigop"
+        });
+        let decoded = decode_spark_wallet_inflow(&big_op, SPARK_OP_TOKENS).expect("big OP inflow");
+        assert_eq!(decoded.token_symbol, "OP");
+        assert_eq!(decoded.whole_amount, 50_000);
+        assert_eq!(decoded.block_num, 258);
     }
 }

@@ -85,6 +85,7 @@ fn chain_liquid_assets(chain: Chain) -> &'static [WatchedAsset] {
             WatchedAsset { symbol: "WETH",   address: "0x4200000000000000000000000000000000000006", decimals: 18, approx_usd_price: 3000 },
             WatchedAsset { symbol: "USDC",   address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6,  approx_usd_price: 1 },
             WatchedAsset { symbol: "USDT",   address: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", decimals: 6,  approx_usd_price: 1 },
+            WatchedAsset { symbol: "OP",     address: "0x4200000000000000000000000000000000000042", decimals: 18, approx_usd_price: 1 },
         ],
         Chain::Solana => &[],
     }
@@ -127,6 +128,10 @@ pub fn spawn_evm_drain_watcher(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_500_000);
+    let min_inflow_usd: u128 = std::env::var("HIRUKO_INFLOW_MIN_USD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50_000);
 
     let http = Client::builder()
         .user_agent("Mozilla/5.0 HirukoTracer/0.4")
@@ -135,6 +140,8 @@ pub fn spawn_evm_drain_watcher(
         .unwrap_or_default();
 
     let bursts: Arc<Mutex<HashMap<(String, String), BurstWindow>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let inflow_cooldown: Arc<Mutex<HashMap<String, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     let ws_url = chain.ws_url();
@@ -146,14 +153,17 @@ pub fn spawn_evm_drain_watcher(
             let alert_tx = alert_tx.clone();
             let http = http.clone();
             let bursts = bursts.clone();
+            let inflow_cooldown = inflow_cooldown.clone();
             async move {
                 handle_transfer_frame(
                     chain,
                     &txt,
                     assets,
                     min_drain_usd,
+                    min_inflow_usd,
                     &scope,
                     &bursts,
+                    &inflow_cooldown,
                     &storage,
                     &http,
                     &alert_tx,
@@ -171,8 +181,10 @@ async fn handle_transfer_frame(
     txt: &str,
     assets: &[WatchedAsset],
     min_drain_usd: u128,
+    min_inflow_usd: u128,
     scope: &SharedScopeMap,
     bursts: &Mutex<HashMap<(String, String), BurstWindow>>,
+    inflow_cooldown: &Mutex<HashMap<String, Instant>>,
     storage: &Storage,
     http: &Client,
     alert_tx: &mpsc::Sender<RadarAlert>,
@@ -199,15 +211,78 @@ async fn handle_transfer_frame(
         return;
     }
 
-    let victim = {
+    let (from_contract, to_contract) = {
         let guard = scope.read().await;
-        if guard.contains_key(&(chain, to_addr.clone())) {
-            return;
+        (
+            guard.get(&(chain, from_addr.clone())).cloned(),
+            guard.get(&(chain, to_addr.clone())).cloned(),
+        )
+    };
+
+    // Large incoming funding into an in-scope reward / merkle / distributor contract
+    if let Some(ref dest) = to_contract {
+        if from_contract.is_none() && is_reward_distributor_contract(dest) {
+            let raw_amount = parse_hex_u128(log["data"].as_str().unwrap_or("0x0"));
+            let scale = 10u128.saturating_pow(asset.decimals);
+            let usd_est = raw_amount
+                .saturating_mul(asset.approx_usd_price as u128)
+                / scale.max(1);
+            if usd_est >= min_inflow_usd {
+                let cd_key = format!("{}:{}:{}", chain.as_str(), to_addr, asset.symbol);
+                let should_alert = {
+                    let mut map = inflow_cooldown.lock().await;
+                    if map.len() > 1024 {
+                        map.clear();
+                    }
+                    match map.get(&cd_key) {
+                        Some(last) if last.elapsed() < Duration::from_secs(1800) => false,
+                        _ => {
+                            map.insert(cd_key, Instant::now());
+                            true
+                        }
+                    }
+                };
+                if should_alert {
+                    let tx_hash = log["transactionHash"].as_str().unwrap_or("");
+                    let details = format!(
+                        "Project: {} (max bounty ${})\nChain: {}\nContract: {} ({})\nToken: {} (~${} est.)\nFrom: {}\nTx: {}\nBounty: {}",
+                        dest.project_name,
+                        dest.max_bounty_usd,
+                        chain,
+                        chain.explorer_address_url(&to_addr),
+                        dest.description,
+                        asset.symbol,
+                        usd_est,
+                        from_addr,
+                        chain.explorer_tx_url(tx_hash),
+                        hiruko_common::bounty_program_url(&dest.program_slug)
+                    );
+                    info!(
+                        chain = %chain,
+                        project = %dest.project_name,
+                        contract = %to_addr,
+                        token = asset.symbol,
+                        usd = usd_est,
+                        "LARGE INFLOW TO IN-SCOPE REWARD/DISTRIBUTOR CONTRACT"
+                    );
+                    let _ = alert_tx
+                        .send(RadarAlert::CustomWatchAlert {
+                            tag: "REWARD / DISTRIBUTOR INFLOW".to_string(),
+                            title: format!(
+                                "{} received ~${} {} on {}",
+                                dest.project_name, usd_est, asset.symbol, chain
+                            ),
+                            details,
+                        })
+                        .await;
+                }
+            }
         }
-        let Some(v_c) = guard.get(&(chain, from_addr.clone())).cloned() else {
-            return;
-        };
-        v_c
+        return;
+    }
+
+    let Some(victim) = from_contract else {
+        return;
     };
 
     if let Some(tag) = lookup_entity(&to_addr) {
@@ -499,6 +574,21 @@ fn word_to_addr(word: &str) -> Option<String> {
     Some(format!("0x{}", clean[24..64].to_ascii_lowercase()))
 }
 
+pub fn is_reward_distributor_contract(c: &ScopedContract) -> bool {
+    let hay = format!("{} {}", c.description, c.project_name).to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "reward",
+        "merkle",
+        "distributor",
+        "claim",
+        "airdrop",
+        "incentive",
+        "farming",
+        "collector",
+    ];
+    KEYWORDS.iter().any(|kw| hay.contains(kw))
+}
+
 pub fn parse_hex_u128(hex_s: &str) -> u128 {
     let clean = hex_s
         .trim()
@@ -526,5 +616,25 @@ mod tests {
             parse_hex_u128("0x0000000000000000000000000000000000000000000000000000000000000000"),
             0
         );
+    }
+
+    #[test]
+    fn matches_reward_and_merkle_distributor_contracts() {
+        let mut sc = ScopedContract {
+            chain: Chain::Optimism,
+            address: "0xf94473bf6ef648638a7b1eeef354fe440721ef41".to_string(),
+            program_slug: "sparklend".to_string(),
+            project_name: "Spark".to_string(),
+            max_bounty_usd: 5_000_000,
+            pay_to_submit: false,
+            submission_fee_usd: 0,
+            description: "SparkRewards Merkle Distributor".to_string(),
+            source_url: String::new(),
+            proxy_impl: None,
+        };
+        assert!(is_reward_distributor_contract(&sc));
+
+        sc.description = "Core Lending Pool".to_string();
+        assert!(!is_reward_distributor_contract(&sc));
     }
 }

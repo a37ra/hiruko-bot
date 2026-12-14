@@ -167,8 +167,19 @@ pub fn format_alert(alert: &RadarAlert) -> String {
             submission_fee_usd,
             contracts,
         } => {
+            let proj_lc = project.to_ascii_lowercase();
+            let high_val_tag = if *max_bounty_usd >= 100_000
+                || ["reward", "merkle", "claim", "distributor", "vault", "airdrop"]
+                    .iter()
+                    .any(|kw| proj_lc.contains(kw))
+            {
+                "[HIGH-VALUE SCOPE] "
+            } else {
+                ""
+            };
             let mut s = format!(
-                "[SCOPE UPDATE] {} {} (max ${}) added {} contract(s):\n",
+                "{}[SCOPE UPDATE] {} {} (max ${}) added {} contract(s):\n",
+                high_val_tag,
                 format_fee_badge(*pay_to_submit, *submission_fee_usd),
                 project,
                 fmt_usd(*max_bounty_usd),
@@ -245,6 +256,37 @@ pub fn format_alert(alert: &RadarAlert) -> String {
                     "- New public/ext functions: {}\n",
                     diff.added_functions.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
                 ));
+                let hot_fns: Vec<&String> = diff
+                    .added_functions
+                    .iter()
+                    .filter(|fn_name| {
+                        let lc = fn_name.to_ascii_lowercase();
+                        [
+                            "claim",
+                            "merkle",
+                            "reward",
+                            "root",
+                            "whitelist",
+                            "pause",
+                            "unpause",
+                            "role",
+                            "owner",
+                        ]
+                        .iter()
+                        .any(|kw| lc.contains(kw))
+                    })
+                    .collect();
+                if !hot_fns.is_empty() {
+                    s.push_str(&format!(
+                        "- *** REWARD / CLAIM / ACCESS FUNCTIONS ADDED: {} ***\n",
+                        hot_fns
+                            .iter()
+                            .take(6)
+                            .map(|f| f.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
             }
             if !diff.added_selectors.is_empty() || !diff.removed_selectors.is_empty() {
                 s.push_str(&format!(
@@ -330,7 +372,7 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
 
     match cmd {
         "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/watches - Live Pump docs & Rysk Whitelist custom watch state\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
+            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/watches - Live Pump docs, Rysk Whitelist & SparkRewards watch state\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
                 .to_string(),
         ),
         "/rh" | "/robinhood" => match storage.get_kv("robinhood_monitor_summary").await {
@@ -350,9 +392,15 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "initializing...".to_string());
+            let spark = storage
+                .get_kv("spark_rewards_status")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "initializing...".to_string());
             Some(format!(
-                "Custom Watchers Status:\n\n1) Pump.fun Public Docs:\n{}\n\n2) Rysk Finance Whitelist:\n{}",
-                pump, rysk
+                "Custom Watchers Status:\n\n1) Pump.fun Public Docs:\n{}\n\n2) Rysk Finance Whitelist:\n{}\n\n3) SparkRewards (OP + ETH + Wallet):\n{}",
+                pump, rysk, spark
             ))
         }
         "/status" | "/scope" => {
