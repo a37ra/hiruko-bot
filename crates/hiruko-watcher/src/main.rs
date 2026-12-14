@@ -6,7 +6,8 @@ mod source_diff;
 
 use anyhow::{anyhow, Result};
 use custom_watchers::{
-    spawn_pump_docs_watcher, spawn_rysk_whitelist_watcher, spawn_spark_rewards_watcher,
+    spawn_lending_radar_watcher, spawn_pump_docs_watcher, spawn_rysk_whitelist_watcher,
+    spawn_spark_rewards_watcher,
 };
 use evm_watcher::{spawn_evm_chain_watcher, ScopeMap};
 use hiruko_common::{Chain, FindingSeverity, RadarAlert, ScopedContract};
@@ -344,8 +345,9 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
     spawn_pump_docs_watcher(storage.clone(), alert_tx.clone());
     spawn_rysk_whitelist_watcher(storage.clone(), alert_tx.clone());
     spawn_spark_rewards_watcher(storage.clone(), alert_tx.clone());
+    spawn_lending_radar_watcher(storage.clone(), alert_tx.clone());
 
-    info!("Hiruko radar active (Phase 0..3 + Robinhood + Pump Docs + Rysk Whitelist + SparkRewards + Global Merkle/Role/Inflow across Ethereum, Arbitrum, Base, Optimism, Solana, HyperEVM, Robinhood). Press Ctrl+C to stop.");
+    info!("Hiruko radar active (Phase 0..3 + Robinhood + Pump Docs + Rysk Whitelist + SparkRewards + Lending Radar + Global Merkle/Role/Inflow across Ethereum, Arbitrum, Base, Optimism, Solana, HyperEVM, Robinhood). Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down Hiruko");
     Ok(())

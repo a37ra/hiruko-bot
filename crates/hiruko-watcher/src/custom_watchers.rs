@@ -27,6 +27,11 @@ const KV_PUMP_ETAG: &str = "pump_public_docs_etag";
 const KV_PUMP_STATUS: &str = "pump_docs_status";
 const KV_RYSK_STATUS: &str = "rysk_wl_status";
 const KV_SPARK_STATUS: &str = "spark_rewards_status";
+const KV_LENDING_SEEN: &str = "lending_radar_seen_slugs";
+const KV_LENDING_TOP: &str = "lending_radar_top";
+const KV_LENDING_STATUS: &str = "lending_radar_status";
+
+const DEFILLAMA_PROTOCOLS_URL: &str = "https://api.llama.fi/protocols";
 
 /// SparkRewards contract & wallet addresses (Optimism + Ethereum).
 pub const SPARK_REWARDS_OP: &str = "0xf94473bf6ef648638a7b1eeef354fe440721ef41";
@@ -1612,4 +1617,306 @@ mod tests {
         assert_eq!(decoded.whole_amount, 50_000);
         assert_eq!(decoded.block_num, 258);
     }
+
+    #[test]
+    fn filters_and_sorts_lending_radar_candidates() {
+        let protos = vec![
+            LlamaProtocol {
+                name: "Huge Aave".to_string(),
+                slug: "huge-aave".to_string(),
+                category: Some("Lending".to_string()),
+                tvl: Some(200_000_000.0), // above $50M cap
+                change_7d: Some(5.0),
+                chains: vec!["Base".to_string()],
+                listed_at: Some(1_790_000_000),
+                url: Some("https://aave.com".to_string()),
+            },
+            LlamaProtocol {
+                name: "Fresh Base Lend".to_string(),
+                slug: "fresh-base-lend".to_string(),
+                category: Some("Lending".to_string()),
+                tvl: Some(3_500_000.0),
+                change_7d: Some(18.5),
+                chains: vec!["Base".to_string()],
+                listed_at: Some(1_785_000_000),
+                url: Some("https://fresh.xyz".to_string()),
+            },
+            LlamaProtocol {
+                name: "HyperPerp".to_string(),
+                slug: "hyperperp".to_string(),
+                category: Some("Derivatives".to_string()),
+                tvl: Some(12_000_000.0),
+                change_7d: Some(42.0),
+                chains: vec!["Hyperliquid L1".to_string()],
+                listed_at: Some(1_791_000_000),
+                url: Some("https://hyperperp.xyz".to_string()),
+            },
+            LlamaProtocol {
+                name: "DEX Only".to_string(),
+                slug: "dex-only".to_string(),
+                category: Some("Dexs".to_string()),
+                tvl: Some(5_000_000.0),
+                change_7d: Some(10.0),
+                chains: vec!["Base".to_string()],
+                listed_at: Some(1_792_000_000),
+                url: None,
+            },
+        ];
+
+        let out = filter_lending_candidates(protos, 1_000_000.0, 50_000_000.0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].slug, "hyperperp"); // newest listed_at first
+        assert_eq!(out[1].slug, "fresh-base-lend");
+    }
+}
+
+// ============================================================================
+// 4. Liquidation Opportunity Radar (DefiLlama fresh Lending / CDP / Perps)
+// ============================================================================
+
+const LENDING_TARGET_CHAINS: &[&str] = &[
+    "Base",
+    "Arbitrum",
+    "Optimism",
+    "Hyperliquid L1",
+    "HyperEVM",
+    "Sonic",
+    "Berachain",
+    "Monad",
+    "Solana",
+    "Sui",
+    "Unichain",
+    "Ink",
+];
+
+const LENDING_TARGET_CATS: &[&str] = &["Lending", "CDP", "Derivatives"];
+
+#[derive(Debug, Deserialize)]
+pub struct LlamaProtocol {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tvl: Option<f64>,
+    #[serde(default)]
+    pub change_7d: Option<f64>,
+    #[serde(default)]
+    pub chains: Vec<String>,
+    #[serde(default, rename = "listedAt")]
+    pub listed_at: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LendingCandidate {
+    pub name: String,
+    pub slug: String,
+    pub category: String,
+    pub tvl_usd: f64,
+    pub change_7d: Option<f64>,
+    pub matched_chains: Vec<String>,
+    pub listed_at: i64,
+    pub url: String,
+}
+
+pub fn filter_lending_candidates(
+    protocols: Vec<LlamaProtocol>,
+    min_tvl: f64,
+    max_tvl: f64,
+) -> Vec<LendingCandidate> {
+    let mut out = Vec::new();
+    for p in protocols {
+        let Some(cat) = p.category else { continue };
+        if !LENDING_TARGET_CATS.iter().any(|c| c.eq_ignore_ascii_case(&cat)) {
+            continue;
+        }
+        let tvl = p.tvl.unwrap_or(0.0);
+        if tvl < min_tvl || tvl > max_tvl {
+            continue;
+        }
+        let matched: Vec<String> = p
+            .chains
+            .into_iter()
+            .filter(|ch| LENDING_TARGET_CHAINS.iter().any(|tc| tc.eq_ignore_ascii_case(ch)))
+            .collect();
+        if matched.is_empty() || p.slug.is_empty() {
+            continue;
+        }
+        out.push(LendingCandidate {
+            name: p.name,
+            slug: p.slug,
+            category: cat,
+            tvl_usd: tvl,
+            change_7d: p.change_7d,
+            matched_chains: matched,
+            listed_at: p.listed_at.unwrap_or(0),
+            url: p.url.unwrap_or_default(),
+        });
+    }
+    // Sort newest listed protocols first, breaking ties by TVL descending.
+    out.sort_by(|a, b| {
+        b.listed_at
+            .cmp(&a.listed_at)
+            .then_with(|| b.tvl_usd.total_cmp(&a.tvl_usd))
+    });
+    out
+}
+
+fn format_lending_top_summary(cands: &[LendingCandidate]) -> String {
+    if cands.is_empty() {
+        return "No Lending/CDP/Perp candidates in $1M-$50M window yet.".to_string();
+    }
+    let mut out = format!(
+        "Fresh Lending / CDP / Perp Targets ($1M-$50M TVL, {} total, newest 15):\n",
+        cands.len()
+    );
+    for c in cands.iter().take(15) {
+        let c7 = match c.change_7d {
+            Some(v) => format!("{:+.1}%", v),
+            None => "n/a".to_string(),
+        };
+        out.push_str(&format!(
+            "- {} [{}] | ${:.2}M (7d {}) | {}\n  {}\n",
+            c.name,
+            c.category,
+            c.tvl_usd / 1_000_000.0,
+            c7,
+            c.matched_chains.join(", "),
+            if c.url.is_empty() {
+                format!("https://defillama.com/protocol/{}", c.slug)
+            } else {
+                c.url.clone()
+            }
+        ));
+    }
+    out
+}
+
+pub fn spawn_lending_radar_watcher(storage: Storage, alert_tx: mpsc::Sender<RadarAlert>) {
+    let poll_secs: u64 = std::env::var("HIRUKO_LENDING_POLL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6 * 3600);
+    let min_tvl: f64 = std::env::var("HIRUKO_LENDING_MIN_TVL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000_000.0);
+    let max_tvl: f64 = std::env::var("HIRUKO_LENDING_MAX_TVL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50_000_000.0);
+
+    let http = Client::builder()
+        .user_agent("Mozilla/5.0 HirukoRadar/0.2")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default();
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
+        loop {
+            tick.tick().await;
+            match poll_lending_radar_once(&http, min_tvl, max_tvl, &storage, &alert_tx).await {
+                Ok((total, newly_added)) => {
+                    let status = format!(
+                        "{} targets in $1M-$50M window (+{} new) | checked {}",
+                        total,
+                        newly_added,
+                        Utc::now().format("%H:%M UTC")
+                    );
+                    let _ = storage.set_kv(KV_LENDING_STATUS, &status).await;
+                }
+                Err(e) => {
+                    warn!(error = %e, "DefiLlama lending radar poll failed");
+                    let status = format!("error ({}) | checked {}", e, Utc::now().format("%H:%M UTC"));
+                    let _ = storage.set_kv(KV_LENDING_STATUS, &status).await;
+                }
+            }
+        }
+    });
+}
+
+async fn poll_lending_radar_once(
+    http: &Client,
+    min_tvl: f64,
+    max_tvl: f64,
+    storage: &Storage,
+    alert_tx: &mpsc::Sender<RadarAlert>,
+) -> anyhow::Result<(usize, usize)> {
+    let resp = http.get(DEFILLAMA_PROTOCOLS_URL).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("DefiLlama HTTP {}", resp.status());
+    }
+    let protocols: Vec<LlamaProtocol> = resp.json().await?;
+    let cands = filter_lending_candidates(protocols, min_tvl, max_tvl);
+    let total = cands.len();
+
+    // Update `/lending` snapshot in SQLite.
+    let top_summary = format_lending_top_summary(&cands);
+    let _ = storage.set_kv(KV_LENDING_TOP, &top_summary).await;
+
+    let saved_seen = storage.get_kv(KV_LENDING_SEEN).await?;
+    let Some(seen_json) = saved_seen else {
+        // First boot: seed baseline without flooding Telegram with 60+ historical protocols.
+        let slugs: Vec<&str> = cands.iter().map(|c| c.slug.as_str()).collect();
+        let _ = storage
+            .set_kv(KV_LENDING_SEEN, &serde_json::to_string(&slugs)?)
+            .await;
+        info!(
+            candidates = total,
+            "Liquidation Opportunity Radar seeded DefiLlama baseline"
+        );
+        return Ok((total, 0));
+    };
+
+    let mut seen: std::collections::HashSet<String> =
+        serde_json::from_str(&seen_json).unwrap_or_default();
+    let mut newly_added = 0usize;
+
+    for c in &cands {
+        if seen.insert(c.slug.clone()) {
+            newly_added += 1;
+            if newly_added <= 5 {
+                let c7 = match c.change_7d {
+                    Some(v) => format!("{:+.1}%", v),
+                    None => "n/a".to_string(),
+                };
+                let details = format!(
+                    "Protocol: {} ({})\nChains: {}\nTVL: ${:.2}M (7d: {})\nURL: {}\nDefiLlama: https://defillama.com/protocol/{}\nAction: Check liquidation mechanism & bot competition before top MEV teams arrive!",
+                    c.name,
+                    c.category,
+                    c.matched_chains.join(", "),
+                    c.tvl_usd / 1_000_000.0,
+                    c7,
+                    c.url,
+                    c.slug
+                );
+                let _ = alert_tx
+                    .send(RadarAlert::CustomWatchAlert {
+                        tag: "NEW LENDING / PERP TARGET".to_string(),
+                        title: format!(
+                            "{} ({}) entered $1M-$50M TVL window on {}",
+                            c.name,
+                            c.category,
+                            c.matched_chains.join("/")
+                        ),
+                        details,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    if newly_added > 0 {
+        let all_slugs: Vec<&String> = seen.iter().collect();
+        let _ = storage
+            .set_kv(KV_LENDING_SEEN, &serde_json::to_string(&all_slugs)?)
+            .await;
+    }
+
+    Ok((total, newly_added))
 }

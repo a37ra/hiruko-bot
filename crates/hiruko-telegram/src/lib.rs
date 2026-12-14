@@ -372,9 +372,13 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
 
     match cmd {
         "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/watches - Live Pump docs, Rysk Whitelist & SparkRewards watch state\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
+            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/watches - Live Pump docs, Rysk, SparkRewards & Lending Radar status\n/lending - Top 15 fresh Lending/CDP/Perp targets ($1M-$50M TVL)\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
                 .to_string(),
         ),
+        "/lending" => match storage.get_kv("lending_radar_top").await {
+            Ok(Some(txt)) => Some(txt),
+            _ => Some("Liquidation Opportunity Radar is initializing first DefiLlama scan...".to_string()),
+        },
         "/rh" | "/robinhood" => match storage.get_kv("robinhood_monitor_summary").await {
             Ok(Some(txt)) => Some(txt),
             _ => Some("Robinhood Chain monitor is initializing first snapshot...".to_string()),
@@ -398,9 +402,15 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "initializing...".to_string());
+            let lending = storage
+                .get_kv("lending_radar_status")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "initializing...".to_string());
             Some(format!(
-                "Custom Watchers Status:\n\n1) Pump.fun Public Docs:\n{}\n\n2) Rysk Finance Whitelist:\n{}\n\n3) SparkRewards (OP + ETH + Wallet):\n{}",
-                pump, rysk, spark
+                "Custom Watchers Status:\n\n1) Pump.fun Public Docs:\n{}\n\n2) Rysk Finance Whitelist:\n{}\n\n3) SparkRewards (OP + ETH + Wallet):\n{}\n\n4) Liquidation Opportunity Radar (DefiLlama):\n{}",
+                pump, rysk, spark, lending
             ))
         }
         "/status" | "/scope" => {
