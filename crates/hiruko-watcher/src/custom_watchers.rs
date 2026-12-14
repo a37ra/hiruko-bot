@@ -1642,20 +1642,20 @@ mod tests {
                 url: Some("https://fresh.xyz".to_string()),
             },
             LlamaProtocol {
-                name: "HyperPerp".to_string(),
-                slug: "hyperperp".to_string(),
-                category: Some("Derivatives".to_string()),
+                name: "HyperCDP".to_string(),
+                slug: "hypercdp".to_string(),
+                category: Some("CDP".to_string()),
                 tvl: Some(12_000_000.0),
                 change_7d: Some(42.0),
                 chains: vec!["Hyperliquid L1".to_string()],
                 listed_at: Some(1_791_000_000),
-                url: Some("https://hyperperp.xyz".to_string()),
+                url: Some("https://hypercdp.xyz".to_string()),
             },
             LlamaProtocol {
-                name: "DEX Only".to_string(),
-                slug: "dex-only".to_string(),
-                category: Some("Dexs".to_string()),
-                tvl: Some(5_000_000.0),
+                name: "Perp Noise".to_string(),
+                slug: "perp-noise".to_string(),
+                category: Some("Derivatives".to_string()),
+                tvl: Some(15_000_000.0),
                 change_7d: Some(10.0),
                 chains: vec!["Base".to_string()],
                 listed_at: Some(1_792_000_000),
@@ -1665,7 +1665,7 @@ mod tests {
 
         let out = filter_lending_candidates(protos, 1_000_000.0, 50_000_000.0);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].slug, "hyperperp"); // newest listed_at first
+        assert_eq!(out[0].slug, "hypercdp"); // newest listed_at first, Derivatives filtered out
         assert_eq!(out[1].slug, "fresh-base-lend");
     }
 }
@@ -1689,7 +1689,7 @@ const LENDING_TARGET_CHAINS: &[&str] = &[
     "Ink",
 ];
 
-const LENDING_TARGET_CATS: &[&str] = &["Lending", "CDP", "Derivatives"];
+const LENDING_TARGET_CATS: &[&str] = &["Lending", "CDP"];
 
 #[derive(Debug, Deserialize)]
 pub struct LlamaProtocol {
@@ -1771,7 +1771,7 @@ fn format_lending_top_summary(cands: &[LendingCandidate]) -> String {
         return "No Lending/CDP/Perp candidates in $1M-$50M window yet.".to_string();
     }
     let mut out = format!(
-        "Fresh Lending / CDP / Perp Targets ($1M-$50M TVL, {} total, newest 15):\n",
+        "Fresh Lending / CDP Targets ($1M-$50M TVL, {} total, newest 15):\n",
         cands.len()
     );
     for c in cands.iter().take(15) {
