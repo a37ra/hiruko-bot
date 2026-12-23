@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Hiruko pipeline: scope, scan, trace, output">
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14162a"/>
+      <stop offset="1" stop-color="#0f101d"/>
+    </linearGradient>
+    <linearGradient id="a1" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#5eead4" stop-opacity="0.2"/></linearGradient>
+    <linearGradient id="a2" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9d8cff"/><stop offset="1" stop-color="#9d8cff" stop-opacity="0.2"/></linearGradient>
+    <linearGradient id="a3" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff8fab"/><stop offset="1" stop-color="#ff8fab" stop-opacity="0.2"/></linearGradient>
+    <linearGradient id="a4" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#f6c177"/><stop offset="1" stop-color="#f6c177" stop-opacity="0.2"/></linearGradient>
+  </defs>
+
+  <rect width="1200" height="300" rx="18" fill="#0a0b12"/>
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="18" fill="none" stroke="#262a45"/>
+
+  <g font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace">
+    <!-- connectors -->
+    <g fill="none" stroke="#3a3f68" stroke-width="1.6" stroke-dasharray="6 6">
+      <path id="c1" d="M278 150 H318">
+        <animate attributeName="stroke-dashoffset" from="0" to="-24" dur="1.2s" repeatCount="indefinite"/>
+      </path>
+      <path id="c2" d="M578 150 H618">
+        <animate attributeName="stroke-dashoffset" from="0" to="-24" dur="1.2s" repeatCount="indefinite"/>
+      </path>
+      <path id="c3" d="M878 150 H918">
+        <animate attributeName="stroke-dashoffset" from="0" to="-24" dur="1.2s" repeatCount="indefinite"/>
+      </path>
+    </g>
+    <g fill="#f4f5fb">
+      <circle r="3.5"><animateMotion dur="2.4s" repeatCount="indefinite"><mpath href="#c1"/></animateMotion></circle>
+      <circle r="3.5"><animateMotion dur="2.4s" begin="0.8s" repeatCount="indefinite"><mpath href="#c2"/></animateMotion></circle>
+      <circle r="3.5"><animateMotion dur="2.4s" begin="1.6s" repeatCount="indefinite"><mpath href="#c3"/></animateMotion></circle>
+    </g>
+
+    <!-- card 1 -->
+    <g>
+      <rect x="30" y="40" width="248" height="220" rx="14" fill="url(#card)" stroke="#2a2e52">
+        <animate attributeName="stroke-opacity" values="1;0.45;1" dur="5s" repeatCount="indefinite"/>
+      </rect>
+      <rect x="30" y="40" width="248" height="3" rx="1.5" fill="url(#a1)"/>
+      <text x="52" y="76" font-size="11" fill="#5eead4" letter-spacing="2">01  SCOPE</text>
+      <text x="52" y="102" font-size="16" font-weight="700" fill="#f4f5fb" font-family="Inter, 'Segoe UI', system-ui, sans-serif">Bounty index</text>
+      <g font-size="11.5" fill="#9aa0c6">
+        <text x="52" y="134">Immunefi, Cantina, Spearbit</text>
+        <text x="52" y="154">Sherlock, Code4rena, Hats</text>
+        <text x="52" y="174">HackenProof, CodeHawks</text>
+        <text x="52" y="194">security.txt of top-TVL</text>
+        <text x="52" y="214" fill="#c9cce6">+ addresses from GitHub</text>
+        <text x="52" y="234" fill="#c9cce6">+ proxy / factory resolve</text>
+      </g>
+    </g>
+
+    <!-- card 2 -->
+    <g>
+      <rect x="318" y="40" width="260" height="220" rx="14" fill="url(#card)" stroke="#2a2e52">
+        <animate attributeName="stroke-opacity" values="1;0.45;1" dur="5s" begin="1.2s" repeatCount="indefinite"/>
+      </rect>
+      <rect x="318" y="40" width="260" height="3" rx="1.5" fill="url(#a2)"/>
+      <text x="340" y="76" font-size="11" fill="#9d8cff" letter-spacing="2">02  SCAN</text>
+      <text x="340" y="102" font-size="16" font-weight="700" fill="#f4f5fb" font-family="Inter, 'Segoe UI', system-ui, sans-serif">41 read-only checks</text>
+      <g font-size="11.5" fill="#9aa0c6">
+        <text x="340" y="134">Oracles and ERC-4626 (12)</text>
+        <text x="340" y="154">EVM bytecode, 7702, 1153 (13)</text>
+        <text x="340" y="174">Solana programs, IDL, ELF (16)</text>
+        <text x="340" y="198" fill="#c9cce6">eth_call and getAccountInfo</text>
+        <text x="340" y="218" fill="#c9cce6">only. Nothing is ever sent.</text>
+      </g>
+    </g>
+
+    <!-- card 3 -->
+    <g>
+      <rect x="618" y="40" width="260" height="220" rx="14" fill="url(#card)" stroke="#2a2e52">
+        <animate attributeName="stroke-opacity" values="1;0.45;1" dur="5s" begin="2.4s" repeatCount="indefinite"/>
+      </rect>
+      <rect x="618" y="40" width="260" height="3" rx="1.5" fill="url(#a3)"/>
+      <text x="640" y="76" font-size="11" fill="#ff8fab" letter-spacing="2">03  TRACE</text>
+      <text x="640" y="102" font-size="16" font-weight="700" fill="#f4f5fb" font-family="Inter, 'Segoe UI', system-ui, sans-serif">Funds and incidents</text>
+      <g font-size="11.5" fill="#9aa0c6">
+        <text x="640" y="134">Hack history, exact dates</text>
+        <text x="640" y="154">Gas funder and peel chains</text>
+        <text x="640" y="174">Bridge, mixer, CEX labels</text>
+        <text x="640" y="194">Activity-hour fingerprint</text>
+        <text x="640" y="218" fill="#c9cce6">Drain watcher with a</text>
+        <text x="640" y="236" fill="#c9cce6">0-100 confidence score</text>
+      </g>
+    </g>
+
+    <!-- card 4 -->
+    <g>
+      <rect x="918" y="40" width="252" height="220" rx="14" fill="url(#card)" stroke="#2a2e52">
+        <animate attributeName="stroke-opacity" values="1;0.45;1" dur="5s" begin="3.6s" repeatCount="indefinite"/>
+      </rect>
+      <rect x="918" y="40" width="252" height="3" rx="1.5" fill="url(#a4)"/>
+      <text x="940" y="76" font-size="11" fill="#f6c177" letter-spacing="2">04  OUTPUT</text>
+      <text x="940" y="102" font-size="16" font-weight="700" fill="#f4f5fb" font-family="Inter, 'Segoe UI', system-ui, sans-serif">CLI, CI and bot</text>
+      <g font-size="11.5" fill="#9aa0c6">
+        <text x="940" y="134">hiruko audit  (--sarif)</text>
+        <text x="940" y="154">hiruko hacks / trace</text>
+        <text x="940" y="174">hiruko bounties --free</text>
+        <text x="940" y="198" fill="#c9cce6">Telegram bot with inline</text>
+        <text x="940" y="218" fill="#c9cce6">buttons, paste an address</text>
+        <text x="940" y="238" fill="#c9cce6">and pick an action</text>
+      </g>
+    </g>
+  </g>
+</svg>
