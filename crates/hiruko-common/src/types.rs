@@ -426,6 +426,12 @@ pub struct ProtocolHack {
     pub target_type: String,
     pub bridge_hack: bool,
     pub source_url: String,
+    #[serde(default)]
+    pub attacker_address: String,
+    #[serde(default)]
+    pub victim_address: String,
+    #[serde(default)]
+    pub attack_tx: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

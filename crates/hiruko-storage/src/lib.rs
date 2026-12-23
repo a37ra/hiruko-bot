@@ -227,6 +227,9 @@ impl Storage {
                 target_type TEXT NOT NULL DEFAULT '',
                 bridge_hack INTEGER NOT NULL DEFAULT 0,
                 source_url TEXT NOT NULL DEFAULT '',
+                attacker_address TEXT NOT NULL DEFAULT '',
+                victim_address TEXT NOT NULL DEFAULT '',
+                attack_tx TEXT NOT NULL DEFAULT '',
                 indexed_at_utc INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_protocol_hacks_date ON protocol_hacks(hack_date_utc DESC);
@@ -235,6 +238,22 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+
+        let _ = sqlx::query(
+            "ALTER TABLE protocol_hacks ADD COLUMN attacker_address TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE protocol_hacks ADD COLUMN victim_address TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE protocol_hacks ADD COLUMN attack_tx TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
 
         sqlx::query(
             r#"
@@ -1038,15 +1057,18 @@ impl Storage {
                 INSERT INTO protocol_hacks (
                     id, project_name, canonical_key, hack_date_utc, date_iso,
                     amount_usd, chains, classification, technique, target_type,
-                    bridge_hack, source_url, indexed_at_utc
+                    bridge_hack, source_url, attacker_address, victim_address, attack_tx, indexed_at_utc
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(id) DO UPDATE SET
-                    amount_usd = excluded.amount_usd,
-                    chains = excluded.chains,
-                    classification = excluded.classification,
-                    technique = excluded.technique,
-                    source_url = excluded.source_url,
+                    amount_usd = MAX(protocol_hacks.amount_usd, excluded.amount_usd),
+                    chains = CASE WHEN excluded.chains != '' THEN excluded.chains ELSE protocol_hacks.chains END,
+                    classification = CASE WHEN excluded.classification != '' THEN excluded.classification ELSE protocol_hacks.classification END,
+                    technique = CASE WHEN excluded.technique != '' THEN excluded.technique ELSE protocol_hacks.technique END,
+                    source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE protocol_hacks.source_url END,
+                    attacker_address = CASE WHEN excluded.attacker_address != '' THEN excluded.attacker_address ELSE protocol_hacks.attacker_address END,
+                    victim_address = CASE WHEN excluded.victim_address != '' THEN excluded.victim_address ELSE protocol_hacks.victim_address END,
+                    attack_tx = CASE WHEN excluded.attack_tx != '' THEN excluded.attack_tx ELSE protocol_hacks.attack_tx END,
                     indexed_at_utc = excluded.indexed_at_utc
                 "#,
             )
@@ -1062,6 +1084,9 @@ impl Storage {
             .bind(&h.target_type)
             .bind(if h.bridge_hack { 1i64 } else { 0i64 })
             .bind(&h.source_url)
+            .bind(&h.attacker_address)
+            .bind(&h.victim_address)
+            .bind(&h.attack_tx)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -1069,6 +1094,37 @@ impl Storage {
         }
         tx.commit().await?;
         Ok(inserted)
+    }
+
+    pub async fn clear_findings(&self, filter: Option<&str>) -> Result<u64> {
+        let mode = filter.unwrap_or("all").trim();
+        let res = match mode.to_ascii_lowercase().as_str() {
+            "" | "all" => {
+                sqlx::query("DELETE FROM invariant_findings")
+                    .execute(&self.pool)
+                    .await?
+            }
+            "high" | "critical" => {
+                sqlx::query("DELETE FROM invariant_findings WHERE severity_rank >= 3")
+                    .execute(&self.pool)
+                    .await?
+            }
+            "medium" | "med" | "low" | "info" => {
+                sqlx::query("DELETE FROM invariant_findings WHERE severity_rank <= 2")
+                    .execute(&self.pool)
+                    .await?
+            }
+            other => {
+                let pat = format!("%{}%", other);
+                sqlx::query(
+                    "DELETE FROM invariant_findings WHERE LOWER(project_name) LIKE ?1 OR LOWER(target_address) LIKE ?1 OR LOWER(check_code) LIKE ?1",
+                )
+                .bind(pat)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        Ok(res.rows_affected())
     }
 
     pub async fn latest_hacks(&self, limit: i64) -> Result<Vec<ProtocolHack>> {
@@ -1087,12 +1143,15 @@ impl Storage {
                 String,
                 i64,
                 String,
+                String,
+                String,
+                String,
             ),
         >(
             r#"
             SELECT id, project_name, canonical_key, hack_date_utc, date_iso,
                    amount_usd, chains, classification, technique, target_type,
-                   bridge_hack, source_url
+                   bridge_hack, source_url, attacker_address, victim_address, attack_tx
             FROM protocol_hacks
             ORDER BY hack_date_utc DESC, amount_usd DESC
             LIMIT ?1
@@ -1105,19 +1164,24 @@ impl Storage {
         Ok(rows
             .into_iter()
             .map(
-                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url)| ProtocolHack {
-                    id,
-                    project_name: proj,
-                    canonical_key: key,
-                    hack_date_utc: ts,
-                    date_iso: iso,
-                    amount_usd: usd,
-                    chains,
-                    classification: cls,
-                    technique: tech,
-                    target_type: ttype,
-                    bridge_hack: br != 0,
-                    source_url: url,
+                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url, atk, vic, tx)| {
+                    ProtocolHack {
+                        id,
+                        project_name: proj,
+                        canonical_key: key,
+                        hack_date_utc: ts,
+                        date_iso: iso,
+                        amount_usd: usd,
+                        chains,
+                        classification: cls,
+                        technique: tech,
+                        target_type: ttype,
+                        bridge_hack: br != 0,
+                        source_url: url,
+                        attacker_address: atk,
+                        victim_address: vic,
+                        attack_tx: tx,
+                    }
                 },
             )
             .collect())
@@ -1146,12 +1210,15 @@ impl Storage {
                 String,
                 i64,
                 String,
+                String,
+                String,
+                String,
             ),
         >(
             r#"
             SELECT id, project_name, canonical_key, hack_date_utc, date_iso,
                    amount_usd, chains, classification, technique, target_type,
-                   bridge_hack, source_url
+                   bridge_hack, source_url, attacker_address, victim_address, attack_tx
             FROM protocol_hacks
             WHERE LOWER(project_name) LIKE ?1 OR canonical_key LIKE ?2
             ORDER BY hack_date_utc DESC, amount_usd DESC
@@ -1167,19 +1234,24 @@ impl Storage {
         Ok(rows
             .into_iter()
             .map(
-                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url)| ProtocolHack {
-                    id,
-                    project_name: proj,
-                    canonical_key: key,
-                    hack_date_utc: ts,
-                    date_iso: iso,
-                    amount_usd: usd,
-                    chains,
-                    classification: cls,
-                    technique: tech,
-                    target_type: ttype,
-                    bridge_hack: br != 0,
-                    source_url: url,
+                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url, atk, vic, tx)| {
+                    ProtocolHack {
+                        id,
+                        project_name: proj,
+                        canonical_key: key,
+                        hack_date_utc: ts,
+                        date_iso: iso,
+                        amount_usd: usd,
+                        chains,
+                        classification: cls,
+                        technique: tech,
+                        target_type: ttype,
+                        bridge_hack: br != 0,
+                        source_url: url,
+                        attacker_address: atk,
+                        victim_address: vic,
+                        attack_tx: tx,
+                    }
                 },
             )
             .collect())
@@ -1379,6 +1451,9 @@ mod tests {
             target_type: "DeFi Lending".to_string(),
             bridge_hack: false,
             source_url: "https://rekt.news/euler-rekt/".to_string(),
+            attacker_address: "0xb66cd966670d962c227b3eaba30a872dbfb995db".to_string(),
+            victim_address: "0x27182842e098f60e3d576794a5bffb0777e025d3".to_string(),
+            attack_tx: "0xc310a0affe2169d1f6feec1c63dbc7f7c62a887fa48795d327d4d2da2d6b111d".to_string(),
         }];
         storage.upsert_protocol_hacks(&hacks).await.unwrap();
 

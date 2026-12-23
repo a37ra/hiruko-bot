@@ -584,6 +584,23 @@ async fn handle_callback_data(
         ["menu", "hacks"] => Some(build_hacks_reply(None, storage).await),
         ["menu", "bounties"] => Some(build_bounties_reply(None, storage).await),
         ["menu", "status"] => Some(build_status_reply(storage).await),
+        ["clear", mode] => {
+            if !is_admin {
+                return Some(BotReply::text(
+                    "Only the bot admin can clear persisted findings.".to_string(),
+                ));
+            }
+            match storage.clear_findings(Some(mode)).await {
+                Ok(n) => Some(BotReply::text(format!(
+                    "Cleared <b>{n}</b> finding(s) (filter: <code>{}</code>).",
+                    escape_html(mode)
+                ))),
+                Err(e) => Some(BotReply::text(format!(
+                    "Failed to clear findings: <code>{}</code>",
+                    escape_html(&e.to_string())
+                ))),
+            }
+        }
         _ => None,
     }
 }
@@ -631,6 +648,12 @@ async fn handle_incoming_text(
                  <code>/incidents</code> - Recent confirmed exploit drain alerts\n\
                  <code>/top</code> / <code>/recent</code> / <code>/status</code> - Radar &amp; scope overview",
             );
+            if is_admin {
+                html.push_str(
+                    "\n\n<b>Admin Maintenance:</b>\n\
+                     <code>/clearfindings [all|high|medium|&lt;project&gt;]</code> - Clear findings from DB",
+                );
+            }
             if is_admin && private_watchers_enabled() {
                 html.push_str(
                     "\n\n<b>Private Admin Watchers:</b>\n\
@@ -727,7 +750,44 @@ async fn handle_incoming_text(
                     escape_html(&short_addr(&f.target_address))
                 ));
             }
-            Some(BotReply::text(out))
+            if is_admin {
+                let btns = if cmd == "/high" {
+                    vec![vec![
+                        InlineButton::cb("Clear HIGH", "clear:high"),
+                        InlineButton::cb("Clear ALL", "clear:all"),
+                    ]]
+                } else {
+                    vec![vec![
+                        InlineButton::cb("Clear MEDIUM", "clear:medium"),
+                        InlineButton::cb("Clear ALL", "clear:all"),
+                    ]]
+                };
+                Some(BotReply::with_buttons(out, btns))
+            } else {
+                Some(BotReply::text(out))
+            }
+        }
+        "/clearfindings" | "/clear" => {
+            if !is_admin {
+                return Some(BotReply::text(
+                    "Only the bot admin can clear persisted findings.".to_string(),
+                ));
+            }
+            let filter = if parts.len() >= 2 {
+                Some(parts[1..].join(" "))
+            } else {
+                Some("all".to_string())
+            };
+            match storage.clear_findings(filter.as_deref()).await {
+                Ok(n) => Some(BotReply::text(format!(
+                    "Cleared <b>{n}</b> finding(s) (filter: <code>{}</code>).",
+                    escape_html(filter.as_deref().unwrap_or("all"))
+                ))),
+                Err(e) => Some(BotReply::text(format!(
+                    "Failed to clear findings: <code>{}</code>",
+                    escape_html(&e.to_string())
+                ))),
+            }
         }
         "/incidents" => {
             let Ok(rows) = storage.recent_incidents(8).await else {
@@ -915,18 +975,42 @@ async fn build_hacks_reply(project_query: Option<&str>, storage: &Storage) -> Bo
         }
     }
     let now = now_unix_secs();
-    let txt = if let Some(q) = project_query {
+    let (txt, first_attacker) = if let Some(q) = project_query {
         match storage.hacks_for_project(q, 10).await {
-            Ok(rows) => format_project_hack_history(q, &rows, now),
-            Err(e) => format!("Failed to query hacks: {e}"),
+            Ok(rows) => {
+                let atk = rows
+                    .iter()
+                    .find(|h| !h.attacker_address.is_empty())
+                    .map(|h| h.attacker_address.clone());
+                (format_project_hack_history(q, &rows, now), atk)
+            }
+            Err(e) => (format!("Failed to query hacks: {e}"), None),
         }
     } else {
         match storage.latest_hacks(10).await {
-            Ok(rows) => format_latest_hacks_report(&rows, now),
-            Err(e) => format!("Failed to query hacks: {e}"),
+            Ok(rows) => {
+                let atk = rows
+                    .iter()
+                    .find(|h| !h.attacker_address.is_empty())
+                    .map(|h| h.attacker_address.clone());
+                (format_latest_hacks_report(&rows, now), atk)
+            }
+            Err(e) => (format!("Failed to query hacks: {e}"), None),
         }
     };
-    BotReply::text(format!("<pre>{}</pre>", escape_html(&txt)))
+    let html = format!("<pre>{}</pre>", escape_html(&txt));
+    if let Some(atk) = first_attacker {
+        if atk.starts_with("0x") && atk.len() == 42 {
+            return BotReply::with_buttons(
+                html,
+                vec![vec![InlineButton::cb(
+                    format!("Trace Attacker {}", short_addr(&atk)),
+                    format!("trace:eth:{atk}"),
+                )]],
+            );
+        }
+    }
+    BotReply::text(html)
 }
 
 async fn build_bounties_reply(query: Option<&str>, storage: &Storage) -> BotReply {

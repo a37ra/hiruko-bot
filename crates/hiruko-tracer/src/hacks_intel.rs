@@ -10,8 +10,13 @@ use reqwest::Client;
 use serde_json::Value;
 
 const DEFILLAMA_HACKS_URL: &str = "https://api.llama.fi/hacks";
+const DEFIHACKLABS_README_URL: &str =
+    "https://raw.githubusercontent.com/SunWeb3Sec/DeFiHackLabs/main/README.md";
+const DEFIHACKLABS_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/SunWeb3Sec/DeFiHackLabs/main/";
 
-/// Downloads and normalizes all verified DeFi & bridge hacks from DefiLlama into SQLite `protocol_hacks`.
+/// Downloads and normalizes all verified DeFi & bridge hacks from DefiLlama into SQLite `protocol_hacks`,
+/// then enriches recent incidents with verified attacker/victim addresses and tx hashes from DeFiHackLabs.
 /// Returns the total number of indexed hack records.
 pub async fn sync_defillama_hacks(http: &Client, storage: &Storage) -> Result<usize> {
     let resp = http
@@ -23,11 +28,234 @@ pub async fn sync_defillama_hacks(http: &Client, storage: &Storage) -> Result<us
         anyhow::bail!("DefiLlama hacks endpoint returned HTTP {}", resp.status());
     }
     let raw: Value = resp.json().await?;
-    let hacks = parse_defillama_hacks_payload(&raw);
+    let mut hacks = parse_defillama_hacks_payload(&raw);
+
+    // Enrich recent hacks with verified Attacker / Vulnerable Contract / Tx addresses from DeFiHackLabs
+    if let Ok(dhl_entries) = fetch_recent_defihacklabs_entries(http, 20).await {
+        merge_defihacklabs_entries(&mut hacks, dhl_entries);
+    }
+
     if !hacks.is_empty() {
         storage.upsert_protocol_hacks(&hacks).await?;
     }
     Ok(hacks.len())
+}
+
+#[derive(Debug, Clone)]
+struct DhlEntry {
+    date_iso: String,
+    hack_date_utc: i64,
+    project_name: String,
+    canonical_key: String,
+    poc_path: String,
+    attacker_address: String,
+    victim_address: String,
+    attack_tx: String,
+    chain: String,
+}
+
+async fn fetch_recent_defihacklabs_entries(http: &Client, limit: usize) -> Result<Vec<DhlEntry>> {
+    let readme = http
+        .get(DEFIHACKLABS_README_URL)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?
+        .text()
+        .await?;
+
+    let mut candidates: Vec<(String, i64, String, String)> = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let lines: Vec<&str> = readme.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix("### ") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(date_raw) = parts.next() else { continue };
+        let Some(proj_raw) = parts.next() else { continue };
+        if date_raw.len() != 8 || !date_raw.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let date_iso = format!("{}-{}-{}", &date_raw[0..4], &date_raw[4..6], &date_raw[6..8]);
+        let ts = chrono::NaiveDate::parse_from_str(&date_iso, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap_or(0);
+        if ts <= 0 {
+            continue;
+        }
+        // Look ahead up to 12 lines for `src/test/...sol`
+        let mut poc_path = None;
+        for ahead in lines.iter().skip(idx + 1).take(12) {
+            if let Some(pos) = ahead.find("src/test/") {
+                let tail = &ahead[pos..];
+                if let Some(end) = tail.find(".sol") {
+                    poc_path = Some(tail[..end + 4].to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(path) = poc_path {
+            if seen_paths.insert(path.clone()) {
+                candidates.push((date_iso, ts, proj_raw.trim_matches(|c| c == '-' || c == ',').to_string(), path));
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (date_iso, ts, project_name, poc_path) in candidates {
+        let url = format!("{DEFIHACKLABS_RAW_BASE}{poc_path}");
+        let Ok(resp) = http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.text().await else { continue };
+        let (attacker, victim, tx_hash, chain) = parse_defihacklabs_poc_header(&body);
+        if attacker.is_empty() && victim.is_empty() {
+            continue;
+        }
+        out.push(DhlEntry {
+            date_iso,
+            hack_date_utc: ts,
+            canonical_key: canonicalize_hack_project(&project_name),
+            project_name,
+            poc_path,
+            attacker_address: attacker,
+            victim_address: victim,
+            attack_tx: tx_hash,
+            chain,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_defihacklabs_poc_header(source: &str) -> (String, String, String, String) {
+    let mut attacker = String::new();
+    let mut victim = String::new();
+    let mut tx_hash = String::new();
+    let mut chain = String::new();
+
+    for line in source.lines().take(40) {
+        let lc = line.to_ascii_lowercase();
+        if attacker.is_empty() && (lc.contains("attacker eoa") || lc.contains("attacker :") || lc.contains("attacker:")) {
+            if let Some(addr) = extract_first_evm_addr(line) {
+                attacker = addr;
+            }
+        } else if victim.is_empty()
+            && (lc.contains("vulnerable") || lc.contains("victim") || lc.contains("target contract"))
+        {
+            if let Some(addr) = extract_first_evm_addr(line) {
+                victim = addr;
+            }
+        } else if tx_hash.is_empty() && (lc.contains("attack tx") || lc.contains("first attack tx")) {
+            if let Some(tx) = extract_first_tx_hash(line) {
+                tx_hash = tx;
+            }
+        } else if chain.is_empty() && lc.contains("// chain") {
+            if let Some((_, rhs)) = line.split_once(':') {
+                let first = rhs.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() && first.len() <= 32 {
+                    chain = first.to_string();
+                }
+            }
+        }
+    }
+    (attacker, victim, tx_hash, chain)
+}
+
+fn merge_defihacklabs_entries(hacks: &mut Vec<ProtocolHack>, dhl_entries: Vec<DhlEntry>) {
+    for dhl in dhl_entries {
+        if let Some(existing) = hacks.iter_mut().find(|h| {
+            h.canonical_key == dhl.canonical_key
+                && (h.hack_date_utc - dhl.hack_date_utc).abs() <= 5 * 86_400
+        }) {
+            if existing.attacker_address.is_empty() {
+                existing.attacker_address = dhl.attacker_address;
+            }
+            if existing.victim_address.is_empty() {
+                existing.victim_address = dhl.victim_address;
+            }
+            if existing.attack_tx.is_empty() {
+                existing.attack_tx = dhl.attack_tx;
+            }
+            if existing.source_url.is_empty() {
+                existing.source_url = format!(
+                    "https://github.com/SunWeb3Sec/DeFiHackLabs/blob/main/{}",
+                    dhl.poc_path
+                );
+            }
+        } else {
+            hacks.push(ProtocolHack {
+                id: format!("dhl:{}:{}", dhl.canonical_key, dhl.date_iso),
+                project_name: dhl.project_name,
+                canonical_key: dhl.canonical_key,
+                hack_date_utc: dhl.hack_date_utc,
+                date_iso: dhl.date_iso,
+                amount_usd: 0,
+                chains: dhl.chain,
+                classification: "DeFiHackLabs PoC".to_string(),
+                technique: String::new(),
+                target_type: "DeFi Protocol".to_string(),
+                bridge_hack: false,
+                source_url: format!(
+                    "https://github.com/SunWeb3Sec/DeFiHackLabs/blob/main/{}",
+                    dhl.poc_path
+                ),
+                attacker_address: dhl.attacker_address,
+                victim_address: dhl.victim_address,
+                attack_tx: dhl.attack_tx,
+            });
+        }
+    }
+    hacks.sort_by(|a, b| {
+        b.hack_date_utc
+            .cmp(&a.hack_date_utc)
+            .then_with(|| b.amount_usd.cmp(&a.amount_usd))
+    });
+}
+
+fn extract_first_evm_addr(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 42 <= bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let cand = &text[i..i + 42];
+            let next_is_hex = bytes
+                .get(i + 42)
+                .is_some_and(|b| b.is_ascii_hexdigit());
+            if !next_is_hex && cand[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(cand.to_ascii_lowercase());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_first_tx_hash(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 66 <= bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let cand = &text[i..i + 66];
+            if cand[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(cand.to_ascii_lowercase());
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn parse_defillama_hacks_payload(raw: &Value) -> Vec<ProtocolHack> {
@@ -72,7 +300,14 @@ pub fn parse_defillama_hacks_payload(raw: &Value) -> Vec<ProtocolHack> {
         let technique = item["technique"].as_str().unwrap_or("").trim().to_string();
         let target_type = item["targetType"].as_str().unwrap_or("").trim().to_string();
         let bridge_hack = item["bridgeHack"].as_bool().unwrap_or(false);
-        let source_url = item["link"].as_str().unwrap_or("").trim().to_string();
+        let source_url = item["source"]
+            .as_str()
+            .or_else(|| item["link"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let desc = item["description"].as_str().unwrap_or("");
+        let attacker_address = extract_first_evm_addr(desc).unwrap_or_default();
 
         let canonical_key = canonicalize_hack_project(name);
         let id = format!("{}:{}:{}", canonical_key, date_iso, amount_usd);
@@ -90,6 +325,9 @@ pub fn parse_defillama_hacks_payload(raw: &Value) -> Vec<ProtocolHack> {
             target_type,
             bridge_hack,
             source_url,
+            attacker_address,
+            victim_address: String::new(),
+            attack_tx: String::new(),
         });
     }
     out.sort_by(|a, b| {
@@ -171,6 +409,22 @@ pub fn format_latest_hacks_report(hacks: &[ProtocolHack], now_ts: i64) -> String
             fmt_usd_commas(h.amount_usd),
             vec_str
         ));
+        if !h.attacker_address.is_empty() || !h.victim_address.is_empty() {
+            let atk = if h.attacker_address.is_empty() {
+                "n/a"
+            } else {
+                h.attacker_address.as_str()
+            };
+            let vic = if h.victim_address.is_empty() {
+                "n/a"
+            } else {
+                h.victim_address.as_str()
+            };
+            out.push_str(&format!("      Attacker: {} | Victim: {}\n", atk, vic));
+        }
+        if !h.attack_tx.is_empty() {
+            out.push_str(&format!("      Tx: {}\n", h.attack_tx));
+        }
         if !h.source_url.is_empty() {
             out.push_str(&format!("      Ref: {}\n", h.source_url));
         }
@@ -213,6 +467,22 @@ pub fn format_project_hack_history(query: &str, hacks: &[ProtocolHack], now_ts: 
             if h.chains.is_empty() { "Multi" } else { &h.chains },
             vector
         ));
+        if !h.attacker_address.is_empty() || !h.victim_address.is_empty() {
+            let atk = if h.attacker_address.is_empty() {
+                "n/a"
+            } else {
+                h.attacker_address.as_str()
+            };
+            let vic = if h.victim_address.is_empty() {
+                "n/a"
+            } else {
+                h.victim_address.as_str()
+            };
+            out.push_str(&format!("    Attacker: {} | Victim: {}\n", atk, vic));
+        }
+        if !h.attack_tx.is_empty() {
+            out.push_str(&format!("    Tx: {}\n", h.attack_tx));
+        }
         if !h.source_url.is_empty() {
             out.push_str(&format!("    Post-mortem: {}\n", h.source_url));
         }
