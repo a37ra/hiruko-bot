@@ -662,10 +662,12 @@ dependencies = [
  "anyhow",
  "chrono",
  "hiruko-common",
+ "hiruko-scanner",
  "hiruko-storage",
  "hiruko-tracer",
  "reqwest",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

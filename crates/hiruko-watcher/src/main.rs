@@ -13,12 +13,17 @@ use evm_watcher::{spawn_evm_chain_watcher, ScopeMap};
 use hiruko_common::{
     format_fee_badge, private_watchers_enabled, Chain, FindingSeverity, RadarAlert, ScopedContract,
 };
-use hiruko_scanner::{run_scope_invariant_scan, ScanOptions};
-use hiruko_scope::{sync_immunefi_scope, sync_universal_scope, ScopeSyncOptions};
+use hiruko_scanner::{
+    audit_single_address, build_scanner_http, findings_to_sarif, run_scope_invariant_scan,
+    ScanOptions,
+};
+use hiruko_scope::{sync_universal_scope, ScopeSyncOptions};
 use hiruko_storage::Storage;
 use hiruko_telegram::{format_alert, spawn_command_loop, TelegramClient};
 use hiruko_tracer::{
-    build_tracer_http, format_trace_dossier, spawn_evm_drain_watcher, trace_address,
+    build_tracer_http, format_latest_hacks_report, format_project_hack_history,
+    format_trace_dossier, now_unix_secs, spawn_evm_drain_watcher, spawn_solana_drain_watcher,
+    sync_defillama_hacks, trace_address,
 };
 use reqwest::Client;
 use robinhood_watcher::spawn_robinhood_bounty_watcher;
@@ -191,6 +196,80 @@ async fn main() -> Result<()> {
             println!("Exported {} findings to {} (gitignored).", n, DEFAULT_JOURNAL_FILE);
             Ok(())
         }
+        "audit" => {
+            if args.len() < 4 {
+                return Err(anyhow!(
+                    "Usage: hiruko audit <ethereum|arbitrum|base|optimism|solana> <address> [--json | --sarif]"
+                ));
+            }
+            let chain = Chain::from_slug(&args[2])
+                .ok_or_else(|| anyhow!("Unsupported chain: {}", args[2]))?;
+            let target_addr = &args[3];
+            let as_sarif = args.iter().any(|a| a == "--sarif");
+            let as_json = args.iter().any(|a| a == "--json");
+            let http = build_scanner_http()?;
+            let findings = audit_single_address(&http, chain, target_addr).await?;
+            if as_sarif {
+                println!("{}", serde_json::to_string_pretty(&findings_to_sarif(&findings))?);
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&findings)?);
+            } else {
+                println!(
+                    "Hiruko v2.0 Live Audit [{}] {} -> {} finding(s):",
+                    chain.short_label(),
+                    target_addr,
+                    findings.len()
+                );
+                for f in &findings {
+                    println!(
+                        "  [{:8} | {:7}] {}\n    -> {}\n    -> {}",
+                        f.severity.as_str(),
+                        f.check_code,
+                        f.title,
+                        f.summary,
+                        f.chain.explorer_address_url(&f.target_address)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "hacks" => {
+            let storage = Storage::connect(&db_url).await?;
+            let force_sync = args.iter().any(|a| a == "--sync");
+            let mut project_q: Option<String> = None;
+            let mut limit: i64 = 15;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--project" | "-p" => {
+                        project_q = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--limit" => {
+                        if let Some(v) = args.get(i + 1) {
+                            limit = v.parse().unwrap_or(15);
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let st = storage.stats().await?;
+            if force_sync || st.indexed_hacks == 0 {
+                let http = build_tracer_http()?;
+                let n = sync_defillama_hacks(&http, &storage).await?;
+                println!("Synced {} historical DeFi hack records from DefiLlama.\n", n);
+            }
+            let now = now_unix_secs();
+            if let Some(ref q) = project_q {
+                let rows = storage.hacks_for_project(q, limit).await?;
+                println!("{}", format_project_hack_history(q, &rows, now));
+            } else {
+                let rows = storage.latest_hacks(limit).await?;
+                println!("{}", format_latest_hacks_report(&rows, now));
+            }
+            Ok(())
+        }
         "trace" => {
             if args.len() < 4 {
                 return Err(anyhow!(
@@ -232,7 +311,7 @@ async fn main() -> Result<()> {
         }
         "run" => run_daemon(db_url, min_bounty).await,
         _ => {
-            println!("Hiruko - DeFi Bug-Bounty Radar, Edge-Case Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--deep-github] [--expand-factories] [--no-proxies] [--rehydrate]\n                                            Sync 9 bug-bounty sources + GitHub/Factory mainnet hydration\n  hiruko bounties [--source <s>] [--chain <c>] [--free-only] [--search <q>]\n                                            Search & filter multi-platform + self-hosted bug bounties\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
+            println!("Hiruko v2.0 - DeFi Bug-Bounty Radar, 41-Check Edge-Case Scanner & Fund-Flow Tracer\n\nCommands:\n  hiruko sync [--deep-github] [--expand-factories] [--no-proxies] [--rehydrate]\n                                            Sync 9 bug-bounty sources + GitHub/Factory mainnet hydration\n  hiruko bounties [--source <s>] [--chain <c>] [--free-only] [--search <q>]\n                                            Search & filter multi-platform + self-hosted bug bounties\n  hiruko audit <chain> <address> [--json|--sarif]\n                                            Run ad-hoc 41-check read-only security audit (CI/SARIF ready)\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko hacks [--sync] [--project <q>]     Show latest DeFi hacks with exact dates & protocol history\n  hiruko trace <chain> <address> [--json]   Run Phase 3 forensic gas-funder, OpSec & TZ trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
             Ok(())
         }
     }
@@ -336,17 +415,27 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         spawn_command_loop(client_cmd, storage.clone());
     }
 
-    // Initial Phase 0 sync on boot (Immunefi + Cantina + Spearbit)
-    let summary = sync_immunefi_scope(&storage, min_bounty, true).await?;
+    // Initial Phase 0 universal 9-source sync + DefiLlama hacks intelligence bootstrap
+    let boot_opts = ScopeSyncOptions {
+        min_bounty_usd: min_bounty,
+        hydrate_proxies: true,
+        deep_github: false,
+        expand_factories: false,
+        crawl_self_hosted: true,
+    };
+    let summary = sync_universal_scope(&storage, &boot_opts).await?;
     for a in summary.alerts {
         let _ = alert_tx.send(a).await;
+    }
+    if let Ok(http) = build_tracer_http() {
+        let _ = sync_defillama_hacks(&http, &storage).await;
     }
 
     let initial_map = build_scope_map(&storage).await?;
     info!(watched_contracts = initial_map.len(), "Loaded multi-platform scoped contracts into RAM");
     let scope: ScopeMap = Arc::new(RwLock::new(initial_map));
 
-    // Periodic 6-hour multi-platform scope refresh
+    // Periodic 6-hour universal scope + hacks intelligence refresh
     {
         let storage_sync = storage.clone();
         let scope_sync = scope.clone();
@@ -356,7 +445,14 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                match sync_immunefi_scope(&storage_sync, min_bounty, true).await {
+                let opts = ScopeSyncOptions {
+                    min_bounty_usd: min_bounty,
+                    hydrate_proxies: true,
+                    deep_github: false,
+                    expand_factories: false,
+                    crawl_self_hosted: true,
+                };
+                match sync_universal_scope(&storage_sync, &opts).await {
                     Ok(sum) => {
                         if let Ok(fresh) = build_scope_map(&storage_sync).await {
                             *scope_sync.write().await = fresh;
@@ -365,7 +461,10 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
                             let _ = tx_sync.send(a).await;
                         }
                     }
-                    Err(e) => warn!(error = %e, "Periodic multi-platform sync failed"),
+                    Err(e) => warn!(error = %e, "Periodic universal scope sync failed"),
+                }
+                if let Ok(http) = build_tracer_http() {
+                    let _ = sync_defillama_hacks(&http, &storage_sync).await;
                 }
             }
         });
@@ -416,6 +515,7 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         spawn_evm_drain_watcher(chain, scope.clone(), storage.clone(), alert_tx.clone());
     }
     spawn_solana_upgrade_watcher(scope.clone(), storage.clone(), alert_tx.clone());
+    spawn_solana_drain_watcher(scope.clone(), storage.clone(), alert_tx.clone());
 
     if private_watchers_enabled() {
         spawn_robinhood_bounty_watcher(storage.clone(), alert_tx.clone());

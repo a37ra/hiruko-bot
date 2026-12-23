@@ -40,10 +40,106 @@ pub struct ScanSummary {
 
 pub fn build_scanner_http() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) HirukoScanner/0.2")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) HirukoScanner/2.0")
         .timeout(Duration::from_secs(18))
         .pool_max_idle_per_host(16)
         .build()?)
+}
+
+/// Runs an ad-hoc single-address read-only audit across all 41 Hiruko detectors (EVM or Solana)
+/// without requiring SQLite scope indexing.
+pub async fn audit_single_address(
+    http: &Client,
+    chain: Chain,
+    address: &str,
+) -> Result<Vec<InvariantFinding>> {
+    let norm_addr = if chain == Chain::Solana {
+        address.trim().to_string()
+    } else {
+        address.trim().to_ascii_lowercase()
+    };
+    let adhoc = ScopedContract {
+        chain,
+        address: norm_addr,
+        program_slug: "adhoc".to_string(),
+        project_name: "Ad-Hoc Target".to_string(),
+        max_bounty_usd: 250_000,
+        pay_to_submit: false,
+        submission_fee_usd: 0,
+        description: "Ad-hoc CLI / Telegram Audit".to_string(),
+        source_url: String::new(),
+        proxy_impl: None,
+        parent_factory: None,
+    };
+    match chain {
+        Chain::Solana => Ok(scan_solana_contract(http, &adhoc).await?.findings),
+        _ => scan_evm_contract(http, &adhoc).await,
+    }
+}
+
+/// Converts Hiruko invariant findings into a standard SARIF v2.1.0 JSON document for GitHub Security / CI.
+pub fn findings_to_sarif(findings: &[InvariantFinding]) -> serde_json::Value {
+    let mut rule_ids = std::collections::BTreeSet::new();
+    for f in findings {
+        rule_ids.insert(f.check_code.clone());
+    }
+    let rules: Vec<serde_json::Value> = rule_ids
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "shortDescription": { "text": format!("Hiruko read-only security detector {id}") }
+            })
+        })
+        .collect();
+
+    let results: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            let level = match f.severity {
+                FindingSeverity::Critical | FindingSeverity::High => "error",
+                FindingSeverity::Medium => "warning",
+                FindingSeverity::Info => "note",
+            };
+            serde_json::json!({
+                "ruleId": f.check_code,
+                "level": level,
+                "message": { "text": format!("{} - {}", f.title, f.summary) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": format!("{}:{}", f.chain.as_str(), f.target_address)
+                        }
+                    }
+                }],
+                "properties": {
+                    "chain": f.chain.as_str(),
+                    "severity": f.severity.as_str(),
+                    "target": f.target_address,
+                    "explorer": f.chain.explorer_address_url(&f.target_address),
+                    "evidence": serde_json::from_str::<serde_json::Value>(&f.evidence_json)
+                        .unwrap_or_else(|_| serde_json::Value::String(f.evidence_json.clone()))
+                }
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "Hiruko",
+                    "version": "2.0.0",
+                    "informationUri": "https://github.com/a37ra/hiruko-bot",
+                    "rules": rules
+                }
+            },
+            "results": results
+        }]
+    })
 }
 
 /// Scans a single contract and persists any discovered findings into SQLite.
