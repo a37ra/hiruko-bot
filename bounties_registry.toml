@@ -1,0 +1,350 @@
+# Hiruko Curated Off-Platform & Flagship Multi-Chain Bug Bounty Registry
+# Contributors can add self-hosted or hybrid Web3 bug bounty programs here.
+# Custom private targets should go into `custom_scopes.toml` (gitignored).
+
+[[programs]]
+slug = "self:hyperliquid.xyz"
+project = "Hyperliquid"
+max_bounty_usd = 1000000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "arbitrum"
+submission_url = "https://hyperliquid.gitbook.io/hyperliquid-docs/bug-bounty-program"
+github_repos = "https://github.com/hyperliquid-dex/contracts"
+contracts = [
+    { chain = "arbitrum", address = "0x2df1c51e09aecf9cacb7bc98cb1742757f163df7", description = "Hyperliquid Arbitrum Bridge2" },
+]
+
+[[programs]]
+slug = "self:jup.ag"
+project = "Jupiter"
+max_bounty_usd = 1000000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "solana"
+submission_url = "https://docs.jup.ag"
+github_repos = "https://github.com/jup-ag/jupiter-cpi"
+contracts = [
+    { chain = "solana", address = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", description = "Jupiter Aggregator v6" },
+    { chain = "solana", address = "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu", description = "Jupiter Perpetuals" },
+    { chain = "solana", address = "j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X", description = "Jupiter Limit Order v2" },
+    { chain = "solana", address = "DCA265Vj8a9CEuX1eb1LWRnDT7uK6q1xMipnNyatn23M", description = "Jupiter DCA" },
+]
+
+[[programs]]
+slug = "self:jito.network"
+project = "Jito"
+max_bounty_usd = 500000
+kyc_required = true
+is_self_hosted = true
+sources = "self-hosted,immunefi"
+ecosystems = "solana"
+submission_url = "https://www.jito.network/security/"
+github_repos = "https://github.com/jito-foundation/jito-programs,https://github.com/jito-foundation/restaking"
+contracts = [
+    { chain = "solana", address = "Jito4APyf642JPZPx3hGc6WWJ8zPKtRbRs4P815Awbb", description = "Jito Stake Pool (JitoSOL)" },
+    { chain = "solana", address = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt", description = "Jito Tip Payment Program" },
+    { chain = "solana", address = "Vau1t6sLNxnzB7ZDsef8TLbPLfyZMYXH8WTNqUdm9g8", description = "Jito Restaking Vault Program" },
+]
+
+[[programs]]
+slug = "self:marinade.finance"
+project = "Marinade"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted,immunefi"
+ecosystems = "solana"
+submission_url = "https://docs.marinade.finance/marinade-protocol/security/bug-bounty"
+github_repos = "https://github.com/marinade-finance/liquid-staking-program"
+contracts = [
+    { chain = "solana", address = "MarBmsSgKXdrN1egZf5sqe1TMai9K1rChYNDJgjq7aD", description = "Marinade Liquid Staking (mSOL)" },
+]
+
+[[programs]]
+slug = "self:sanctum.so"
+project = "Sanctum"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "solana"
+submission_url = "https://learn.sanctum.so/docs/security"
+github_repos = "https://github.com/igneous-labs/S"
+contracts = [
+    { chain = "solana", address = "5ocnV1qiCgaQR8Jb8xWnVbApfaygJ8tNoZfgPwsgx9kx", description = "Sanctum S Infinity Pool Controller" },
+]
+
+[[programs]]
+slug = "self:marginfi.com"
+project = "Marginfi"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "solana"
+submission_url = "https://github.com/mrgnlabs/marginfi-v2/blob/main/SECURITY.md"
+github_repos = "https://github.com/mrgnlabs/marginfi-v2"
+contracts = [
+    { chain = "solana", address = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA", description = "Marginfi v2 Lending" },
+]
+
+[[programs]]
+slug = "self:meteora.ag"
+project = "Meteora"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "solana"
+submission_url = "https://docs.meteora.ag/security/bug-bounty"
+github_repos = "https://github.com/MeteoraAg/dlmm-sdk"
+contracts = [
+    { chain = "solana", address = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo", description = "Meteora DLMM" },
+    { chain = "solana", address = "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB", description = "Meteora Dynamic AMM Pools" },
+]
+
+[[programs]]
+slug = "self:ellipsislabs.xyz"
+project = "Phoenix"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "solana"
+submission_url = "https://github.com/Ellipsis-Labs/phoenix-v1/blob/master/SECURITY.md"
+github_repos = "https://github.com/Ellipsis-Labs/phoenix-v1"
+contracts = [
+    { chain = "solana", address = "PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY", description = "Phoenix v1 Orderbook" },
+]
+
+[[programs]]
+slug = "self:curve.fi"
+project = "Curve Finance"
+max_bounty_usd = 250000
+kyc_required = false
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://curve.fi/bugbounty"
+github_repos = "https://github.com/curvefi/curve-stablecoin,https://github.com/curvefi/curve-llamalend"
+contracts = [
+    { chain = "ethereum", address = "0xc9332fdcb1c491dcc683bae86fe3cb70360738bc", description = "Curve crvUSD ControllerFactory" },
+    { chain = "ethereum", address = "0xea6876dde9e3467564acbee1ed5bac88783205e0", description = "Curve LlamaLend OneWayLendingFactory" },
+    { chain = "arbitrum", address = "0xcaec110c784c9df37240a8ce096d352a75922dea", description = "Curve LlamaLend Arbitrum Factory" },
+]
+
+[[programs]]
+slug = "self:safe.global"
+project = "Safe"
+max_bounty_usd = 1000000
+kyc_required = true
+is_self_hosted = true
+sources = "self-hosted"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://safe.global/security"
+github_repos = "https://github.com/safe-global/safe-smart-account"
+contracts = [
+    { chain = "ethereum", address = "0x41675c099f32341bf84bfc5382af534df5c7461a", description = "Safe v1.4.1 Singleton" },
+    { chain = "arbitrum", address = "0x41675c099f32341bf84bfc5382af534df5c7461a", description = "Safe v1.4.1 Singleton" },
+    { chain = "base", address = "0x41675c099f32341bf84bfc5382af534df5c7461a", description = "Safe v1.4.1 Singleton" },
+    { chain = "optimism", address = "0x41675c099f32341bf84bfc5382af534df5c7461a", description = "Safe v1.4.1 Singleton" },
+]
+
+[[programs]]
+slug = "aave"
+project = "Aave"
+max_bounty_usd = 10000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi,cantina"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://immunefi.com/bug-bounty/aave/"
+github_repos = "https://github.com/aave-dao/aave-v3-origin"
+contracts = [
+    { chain = "ethereum", address = "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2", description = "Aave V3 Core Pool" },
+    { chain = "arbitrum", address = "0x794a61358d6845594f94dc1db02a252b5b4814ad", description = "Aave V3 Arbitrum Pool" },
+    { chain = "base", address = "0xa238dd80c259a72e81d7e4664a9801593f98d1c5", description = "Aave V3 Base Pool" },
+    { chain = "optimism", address = "0x794a61358d6845594f94dc1db02a252b5b4814ad", description = "Aave V3 Optimism Pool" },
+]
+
+[[programs]]
+slug = "sky"
+project = "Sky (MakerDAO)"
+max_bounty_usd = 10000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi,cantina"
+ecosystems = "ethereum,base,arbitrum"
+submission_url = "https://immunefi.com/bug-bounty/sky/"
+github_repos = "https://github.com/sky-ecosystem/usds"
+contracts = [
+    { chain = "ethereum", address = "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b", description = "MakerDAO MCD Vat" },
+    { chain = "ethereum", address = "0xdc035d45d973e3ec169d2276ddab16f1e407384f", description = "Sky USDS Stablecoin" },
+    { chain = "ethereum", address = "0xa3931d71877c0e7a3148cb7eb4463524fec27fbd", description = "Sky sUSDS ERC-4626 Savings Vault" },
+]
+
+[[programs]]
+slug = "lido"
+project = "Lido"
+max_bounty_usd = 2000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi"
+ecosystems = "ethereum"
+submission_url = "https://immunefi.com/bug-bounty/lido/"
+github_repos = "https://github.com/lidofinance/core"
+contracts = [
+    { chain = "ethereum", address = "0xae7ab96520de3a18e5e111b5eaab095312d7fe84", description = "Lido stETH Proxy" },
+    { chain = "ethereum", address = "0x889edc2edab5f40e902b864ad4d7ade8e412f9b1", description = "Lido WithdrawalQueueERC721" },
+    { chain = "ethereum", address = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0", description = "Lido wstETH" },
+]
+
+[[programs]]
+slug = "eigenlayer"
+project = "EigenLayer"
+max_bounty_usd = 5000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi,cantina"
+ecosystems = "ethereum"
+submission_url = "https://immunefi.com/bug-bounty/eigenlayer/"
+github_repos = "https://github.com/Layr-Labs/eigenlayer-contracts"
+contracts = [
+    { chain = "ethereum", address = "0x858646372cc42e1a627fce94aa7a7033e7cf075a", description = "EigenLayer StrategyManager" },
+    { chain = "ethereum", address = "0x39053d51b77dc0d36036fc1fcc8cb819df8ef37a", description = "EigenLayer DelegationManager" },
+]
+
+[[programs]]
+slug = "ethena"
+project = "Ethena"
+max_bounty_usd = 3000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi,cantina"
+ecosystems = "ethereum"
+submission_url = "https://immunefi.com/bug-bounty/ethena/"
+contracts = [
+    { chain = "ethereum", address = "0x4c9edd5852cd905f086c759e8383e09bff1e68b3", description = "Ethena USDe" },
+    { chain = "ethereum", address = "0x9d39a5de30e57443bff2a8307a4256c8797a3497", description = "Ethena Staked USDe (sUSDe ERC-4626)" },
+]
+
+[[programs]]
+slug = "pendle"
+project = "Pendle"
+max_bounty_usd = 2000000
+kyc_required = true
+is_self_hosted = false
+sources = "cantina,immunefi"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://cantina.xyz/bounties"
+github_repos = "https://github.com/pendle-finance/pendle-core-v2-public"
+contracts = [
+    { chain = "ethereum", address = "0x888888888889758f76e7103c6cbf23abbf58f946", description = "Pendle RouterV4" },
+    { chain = "arbitrum", address = "0x888888888889758f76e7103c6cbf23abbf58f946", description = "Pendle RouterV4" },
+    { chain = "base", address = "0x888888888889758f76e7103c6cbf23abbf58f946", description = "Pendle RouterV4" },
+    { chain = "optimism", address = "0x888888888889758f76e7103c6cbf23abbf58f946", description = "Pendle RouterV4" },
+]
+
+[[programs]]
+slug = "layerzero"
+project = "LayerZero"
+max_bounty_usd = 15000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi"
+ecosystems = "ethereum,arbitrum,base,optimism,solana"
+submission_url = "https://immunefi.com/bug-bounty/layerzero/"
+github_repos = "https://github.com/LayerZero-Labs/LayerZero-v2"
+contracts = [
+    { chain = "ethereum", address = "0x1a44076050125825900e736c501f859c50fe728c", description = "LayerZero EndpointV2" },
+    { chain = "arbitrum", address = "0x1a44076050125825900e736c501f859c50fe728c", description = "LayerZero EndpointV2" },
+    { chain = "base", address = "0x1a44076050125825900e736c501f859c50fe728c", description = "LayerZero EndpointV2" },
+    { chain = "optimism", address = "0x1a44076050125825900e736c501f859c50fe728c", description = "LayerZero EndpointV2" },
+    { chain = "solana", address = "76y77prsiCMvXMjuoZ5VRrhG5qYBrUMYTE5WgHqgjEn6", description = "LayerZero v2 Solana Endpoint" },
+]
+
+[[programs]]
+slug = "fluid"
+project = "Fluid (Instadapp)"
+max_bounty_usd = 500000
+kyc_required = false
+is_self_hosted = false
+sources = "immunefi,self-hosted"
+ecosystems = "ethereum,arbitrum,base"
+submission_url = "https://immunefi.com/bug-bounty/fluid/"
+github_repos = "https://github.com/Instadapp/fluid-contracts-public"
+contracts = [
+    { chain = "ethereum", address = "0x52aa899454998be5b000ad077a46bbe360f4e497", description = "Fluid Liquidity Layer" },
+    { chain = "arbitrum", address = "0x52aa899454998be5b000ad077a46bbe360f4e497", description = "Fluid Liquidity Layer" },
+    { chain = "base", address = "0x52aa899454998be5b000ad077a46bbe360f4e497", description = "Fluid Liquidity Layer" },
+]
+
+[[programs]]
+slug = "across"
+project = "Across"
+max_bounty_usd = 1000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://immunefi.com/bug-bounty/across/"
+github_repos = "https://github.com/across-protocol/contracts"
+contracts = [
+    { chain = "ethereum", address = "0x5c7bcd6e7de5423a257d81b442095a1a6ced35c5", description = "Across HubPool / SpokePool ETH" },
+    { chain = "arbitrum", address = "0xe35e9842fceaca96570b734083f4a58e8f7c5f2a", description = "Across Arbitrum_SpokePool" },
+    { chain = "base", address = "0x09aea4b2242abc8bb4bb78d537a67a245a7bec64", description = "Across Base_SpokePool" },
+    { chain = "optimism", address = "0x6f26bf09b1c792e3228e5467807a900a503c0281", description = "Across Optimism_SpokePool" },
+]
+
+[[programs]]
+slug = "gmx"
+project = "GMX"
+max_bounty_usd = 5000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi"
+ecosystems = "arbitrum"
+submission_url = "https://immunefi.com/bug-bounty/gmx/"
+github_repos = "https://github.com/gmx-io/gmx-synthetics"
+contracts = [
+    { chain = "arbitrum", address = "0xfd70de6b91282d8017aa4e741e9ae325cab992d8", description = "GMX V2 DataStore" },
+    { chain = "arbitrum", address = "0x7c68c7866a64fa2160f78eeae12217ffbf871fa8", description = "GMX V2 ExchangeRouter" },
+]
+
+[[programs]]
+slug = "balancer"
+project = "Balancer"
+max_bounty_usd = 1000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://immunefi.com/bug-bounty/balancer/"
+github_repos = "https://github.com/balancer/balancer-v3-monorepo"
+contracts = [
+    { chain = "ethereum", address = "0xba12222222228d8ba445958a75a0704d566bf2c8", description = "Balancer V2 Vault" },
+    { chain = "arbitrum", address = "0xba12222222228d8ba445958a75a0704d566bf2c8", description = "Balancer V2 Vault" },
+    { chain = "base", address = "0xba12222222228d8ba445958a75a0704d566bf2c8", description = "Balancer V2 Vault" },
+    { chain = "optimism", address = "0xba12222222228d8ba445958a75a0704d566bf2c8", description = "Balancer V2 Vault" },
+    { chain = "ethereum", address = "0xba1333333333a1ba1108e8412f11850a5c319ba9", description = "Balancer V3 Vault" },
+]
+
+[[programs]]
+slug = "compound"
+project = "Compound V3"
+max_bounty_usd = 1000000
+kyc_required = true
+is_self_hosted = false
+sources = "immunefi,cantina"
+ecosystems = "ethereum,arbitrum,base,optimism"
+submission_url = "https://immunefi.com/bug-bounty/compoundfinance/"
+github_repos = "https://github.com/compound-finance/comet"
+contracts = [
+    { chain = "ethereum", address = "0xc3d688b66703497daa19211eedff47f25384cdc3", description = "Compound V3 cUSDCv3" },
+    { chain = "arbitrum", address = "0x9c4ec768c28520b50860ea7a15bd7213a9ff58bf", description = "Compound V3 Arbitrum cUSDCv3" },
+    { chain = "base", address = "0xb125e6687d4313864e53df431d5425969c15eb2f", description = "Compound V3 Base cUSDCv3" },
+    { chain = "optimism", address = "0x2e44e174f7d53f0212823ac11c01a11d58c5bcb", description = "Compound V3 Optimism cUSDCv3" },
+]

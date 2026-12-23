@@ -2,6 +2,8 @@
 //! Deduplicates strictly against Immunefi by canonical project key and `(Chain, address)`.
 
 use crate::extract_chain_and_address;
+use crate::github_hydrator::extract_github_repos;
+use crate::sources::merge_csv_tokens;
 use anyhow::Result;
 use hiruko_common::{bounty_program_url, BountyProgram, Chain, ScopedContract};
 use reqwest::Client;
@@ -217,18 +219,28 @@ pub async fn merge_cantina_and_spearbit_scopes(
     let before_progs = programs.len();
     let before_contracts = contracts_map.len();
 
-    if let Err(e) = fetch_and_merge_feed(
-        http,
-        CANTINA_BOUNTIES_URL,
-        "cantina",
-        min_bounty_usd,
-        programs,
-        &mut key_to_idx,
-        contracts_map,
-    )
-    .await
-    {
-        warn!(error = %e, "Cantina bounties sync skipped due to error");
+    for offset in [0usize, 200] {
+        let paged = format!("{CANTINA_BOUNTIES_URL}&offset={offset}");
+        match fetch_and_merge_feed(
+            http,
+            &paged,
+            "cantina",
+            min_bounty_usd,
+            programs,
+            &mut key_to_idx,
+            contracts_map,
+        )
+        .await
+        {
+            Ok(n) if n < 180 => break,
+            Ok(_) => {}
+            Err(e) => {
+                if offset == 0 {
+                    warn!(error = %e, "Cantina bounties sync skipped due to error");
+                }
+                break;
+            }
+        }
     }
 
     if let Err(e) = fetch_and_merge_feed(
@@ -263,7 +275,7 @@ async fn fetch_and_merge_feed(
     programs: &mut Vec<BountyProgram>,
     key_to_idx: &mut HashMap<String, usize>,
     contracts_map: &mut HashMap<(Chain, String), ScopedContract>,
-) -> Result<()> {
+) -> Result<usize> {
     let entries: Vec<CantinaEntry> = http
         .get(url)
         .send()
@@ -271,6 +283,7 @@ async fn fetch_and_merge_feed(
         .error_for_status()?
         .json()
         .await?;
+    let raw_count = entries.len();
 
     for entry in entries {
         let entry_id = entry.id.unwrap_or_default();
@@ -329,13 +342,8 @@ async fn fetch_and_merge_feed(
                     p.pay_to_submit = false;
                     p.submission_fee_usd = 0;
                 }
-                if !p.ecosystems.contains(source_prefix) {
-                    if p.ecosystems.is_empty() {
-                        p.ecosystems = source_prefix.to_string();
-                    } else {
-                        p.ecosystems = format!("{},{}", p.ecosystems, source_prefix);
-                    }
-                }
+                p.sources = merge_csv_tokens(&p.sources, source_prefix);
+                p.ecosystems = merge_csv_tokens(&p.ecosystems, source_prefix);
                 (
                     p.slug.clone(),
                     p.project.clone(),
@@ -421,7 +429,11 @@ async fn fetch_and_merge_feed(
             blobs.push(("Instructions".to_string(), inst));
         }
 
+        let mut discovered_gh = Vec::new();
         for (label, text) in &blobs {
+            for gh in extract_github_repos(text) {
+                discovered_gh.push(gh);
+            }
             for (chain, addr, src_url) in extract_contracts_from_markdown(text) {
                 upsert_dedup_contract(
                     contracts_map,
@@ -439,6 +451,13 @@ async fn fetch_and_merge_feed(
                         parent_factory: None,
                     },
                 );
+            }
+        }
+
+        if !discovered_gh.is_empty() {
+            if let Some(&p_idx) = key_to_idx.get(&canon_name) {
+                programs[p_idx].github_repos =
+                    merge_csv_tokens(&programs[p_idx].github_repos, &discovered_gh.join(","));
             }
         }
 
@@ -470,7 +489,7 @@ async fn fetch_and_merge_feed(
         }
     }
 
-    Ok(())
+    Ok(raw_count)
 }
 
 fn upsert_dedup_contract(

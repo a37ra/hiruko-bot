@@ -10,9 +10,11 @@ use custom_watchers::{
     spawn_spark_rewards_watcher,
 };
 use evm_watcher::{spawn_evm_chain_watcher, ScopeMap};
-use hiruko_common::{private_watchers_enabled, Chain, FindingSeverity, RadarAlert, ScopedContract};
+use hiruko_common::{
+    format_fee_badge, private_watchers_enabled, Chain, FindingSeverity, RadarAlert, ScopedContract,
+};
 use hiruko_scanner::{run_scope_invariant_scan, ScanOptions};
-use hiruko_scope::sync_immunefi_scope;
+use hiruko_scope::{sync_immunefi_scope, sync_universal_scope, ScopeSyncOptions};
 use hiruko_storage::Storage;
 use hiruko_telegram::{format_alert, spawn_command_loop, TelegramClient};
 use hiruko_tracer::{
@@ -56,16 +58,29 @@ async fn main() -> Result<()> {
         "sync" => {
             let hydrate = !args.iter().any(|a| a == "--no-proxies");
             let rehydrate = args.iter().any(|a| a == "--rehydrate");
+            let deep_github = args.iter().any(|a| a == "--deep-github");
+            let expand_factories = args.iter().any(|a| a == "--expand-factories");
+            let crawl_self_hosted = !args.iter().any(|a| a == "--no-self-hosted");
             let storage = Storage::connect(&db_url).await?;
             if rehydrate {
                 storage.reset_unchecked_proxies().await?;
             }
-            let summary = sync_immunefi_scope(&storage, min_bounty, hydrate).await?;
+            let opts = ScopeSyncOptions {
+                min_bounty_usd: min_bounty,
+                hydrate_proxies: hydrate,
+                deep_github,
+                expand_factories,
+                crawl_self_hosted,
+            };
+            let summary = sync_universal_scope(&storage, &opts).await?;
             let st = storage.stats().await?;
             println!(
-                "Sync complete (Immunefi + Cantina + Spearbit, deduplicated):\n  - Active programs : {}\n  - Unique contracts: {}\n  - New proxies     : {} (total known proxies: {})",
+                "Universal 9-Source Sync Complete (Immunefi + Cantina + Spearbit + Sherlock + C4 + HackenProof + CodeHawks + Self-Hosted):\n  - Active programs   : {} ({} direct self-hosted)\n  - Unique contracts  : {} (GitHub hydrated: +{}, Factory top-TVL: +{})\n  - New proxies       : {} (total known proxies: {})",
                 summary.programs_indexed,
+                summary.self_hosted_programs,
                 summary.contracts_indexed,
+                summary.github_hydrated_contracts,
+                summary.factory_expanded_contracts,
                 summary.proxies_hydrated,
                 st.known_proxies
             );
@@ -75,6 +90,66 @@ async fn main() -> Result<()> {
             println!("\nTop 10 watched programs by max bounty:");
             for (proj, slug, max_b, cnt) in storage.top_programs(10).await? {
                 println!("  - {:26} (${:>10}) - {} contracts [{}]", proj, max_b, cnt, slug);
+            }
+            Ok(())
+        }
+        "bounties" => {
+            let storage = Storage::connect(&db_url).await?;
+            let mut source_f: Option<String> = None;
+            let mut chain_f: Option<Chain> = None;
+            let mut free_only = false;
+            let mut search_q: Option<String> = None;
+            let mut limit: i64 = 25;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--source" => {
+                        source_f = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--chain" => {
+                        if let Some(v) = args.get(i + 1) {
+                            chain_f = Chain::from_slug(v);
+                        }
+                        i += 2;
+                    }
+                    "--free-only" | "--free" => {
+                        free_only = true;
+                        i += 1;
+                    }
+                    "--search" | "-q" => {
+                        search_q = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--limit" => {
+                        if let Some(v) = args.get(i + 1) {
+                            limit = v.parse().unwrap_or(25);
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let rows = storage
+                .search_bounty_programs(
+                    source_f.as_deref(),
+                    chain_f,
+                    free_only,
+                    search_q.as_deref(),
+                    limit,
+                )
+                .await?;
+            println!("Matched Bug Bounty Programs ({}):", rows.len());
+            for (p, cnt) in rows {
+                println!(
+                    "  - {:24} | ${:>10} | {:10} | {:18} | {:3} contracts | {}",
+                    truncate_str(&p.project, 24),
+                    p.max_bounty_usd,
+                    format_fee_badge(p.pay_to_submit, p.submission_fee_usd),
+                    truncate_str(&p.sources, 18),
+                    cnt,
+                    p.effective_url()
+                );
             }
             Ok(())
         }
@@ -157,7 +232,7 @@ async fn main() -> Result<()> {
         }
         "run" => run_daemon(db_url, min_bounty).await,
         _ => {
-            println!("Hiruko - DeFi Bug-Bounty Radar, Invariant Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--no-proxies] [--rehydrate]  Sync Immunefi + Cantina + Spearbit scopes (deduplicated)\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
+            println!("Hiruko - DeFi Bug-Bounty Radar, Edge-Case Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--deep-github] [--expand-factories] [--no-proxies] [--rehydrate]\n                                            Sync 9 bug-bounty sources + GitHub/Factory mainnet hydration\n  hiruko bounties [--source <s>] [--chain <c>] [--free-only] [--search <q>]\n                                            Search & filter multi-platform + self-hosted bug bounties\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
             Ok(())
         }
     }

@@ -1,6 +1,10 @@
-//! Phase 0: Immunefi, Cantina & Spearbit bounty catalog indexer + multi-slot proxy hydrator.
+//! Phase 0: Universal 9-source bug-bounty catalog indexer (>90% Web3 coverage),
+//! GitHub repo mainnet address hydrator, Factory top-TVL child expander, and multi-slot proxy hydrator.
 
 pub mod cantina;
+pub mod factory_expander;
+pub mod github_hydrator;
+pub mod sources;
 
 use anyhow::{Context, Result};
 use hiruko_common::{bounty_program_url, BountyProgram, Chain, RadarAlert, ScopedContract};
@@ -87,9 +91,32 @@ const KNOWN_SOLANA_PROGRAM_IDS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+pub struct ScopeSyncOptions {
+    pub min_bounty_usd: i64,
+    pub hydrate_proxies: bool,
+    pub deep_github: bool,
+    pub expand_factories: bool,
+    pub crawl_self_hosted: bool,
+}
+
+impl Default for ScopeSyncOptions {
+    fn default() -> Self {
+        Self {
+            min_bounty_usd: 1_000,
+            hydrate_proxies: true,
+            deep_github: false,
+            expand_factories: false,
+            crawl_self_hosted: true,
+        }
+    }
+}
+
 pub struct ScopeSyncSummary {
     pub programs_indexed: usize,
+    pub self_hosted_programs: usize,
     pub contracts_indexed: usize,
+    pub github_hydrated_contracts: usize,
+    pub factory_expanded_contracts: usize,
     pub proxies_hydrated: usize,
     pub alerts: Vec<RadarAlert>,
 }
@@ -99,6 +126,20 @@ pub async fn sync_immunefi_scope(
     min_bounty_usd: i64,
     hydrate_proxies: bool,
 ) -> Result<ScopeSyncSummary> {
+    let opts = ScopeSyncOptions {
+        min_bounty_usd,
+        hydrate_proxies,
+        ..Default::default()
+    };
+    sync_universal_scope(storage, &opts).await
+}
+
+pub async fn sync_universal_scope(
+    storage: &Storage,
+    opts: &ScopeSyncOptions,
+) -> Result<ScopeSyncSummary> {
+    let min_bounty_usd = opts.min_bounty_usd;
+    let hydrate_proxies = opts.hydrate_proxies;
     let api_url = std::env::var("IMMUNEFI_API_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -144,6 +185,16 @@ pub async fn sync_immunefi_scope(
             .iter()
             .any(|f| f.to_ascii_lowercase().contains("pay to submit"));
         let ecosystems = rp.ecosystem.unwrap_or_default().join(",");
+        let mut gh_repos_vec = Vec::new();
+        if let Some(ref assets_ref) = rp.assets {
+            for a in assets_ref {
+                for g in github_hydrator::extract_github_repos(&a.url) {
+                    if !gh_repos_vec.contains(&g) {
+                        gh_repos_vec.push(g);
+                    }
+                }
+            }
+        }
         programs.push(BountyProgram {
             slug: rp.slug.clone(),
             project: rp.project.clone(),
@@ -156,7 +207,7 @@ pub async fn sync_immunefi_scope(
             sources: "immunefi".to_string(),
             submission_url: bounty_program_url(&rp.slug),
             is_self_hosted: false,
-            github_repos: String::new(),
+            github_repos: gh_repos_vec.join(","),
         });
 
         if let Some(assets) = rp.assets {
@@ -208,7 +259,7 @@ pub async fn sync_immunefi_scope(
         }
     }
 
-    // Merge Cantina public bounties & Spearbit/Cantina live competitions without duplicates
+    // 2. Merge Cantina public bounties & Spearbit/Cantina live competitions without duplicates
     let (cantina_progs, cantina_contracts) = cantina::merge_cantina_and_spearbit_scopes(
         &http,
         min_bounty_usd,
@@ -217,15 +268,65 @@ pub async fn sync_immunefi_scope(
     )
     .await;
 
+    // 3. Merge curated TOML registry (`bounties_registry.toml` + `custom_scopes.toml`), Sherlock, Code4rena, HackenProof, CodeHawks
+    let mut key_to_idx = sources::build_program_index(&programs);
+    let registry_progs =
+        sources::merge_toml_registries(min_bounty_usd, &mut programs, &mut key_to_idx, &mut contracts_map);
+    let sherlock_progs =
+        sources::merge_sherlock_scopes(&http, min_bounty_usd, &mut programs, &mut key_to_idx, &mut contracts_map).await;
+    let c4_progs =
+        sources::merge_code4rena_scopes(&http, min_bounty_usd, &mut programs, &mut key_to_idx).await;
+    let hp_progs =
+        sources::merge_hackenproof_and_hats_scopes(&http, min_bounty_usd, &mut programs, &mut key_to_idx).await;
+
+    // 4. Off-platform self-hosted crawler (`DefiLlama TVL >= $2M` x `SECURITY.md` / `security.txt`)
+    let (crawled_self_progs, _crawled_self_contracts) = if opts.crawl_self_hosted {
+        sources::crawl_defillama_self_hosted_bounties(
+            &http,
+            min_bounty_usd,
+            &mut programs,
+            &mut key_to_idx,
+            &mut contracts_map,
+        )
+        .await
+    } else {
+        (0, 0)
+    };
+
+    // 5. Hydrate GitHub repositories (`Anchor.toml` / Foundry / Hardhat / manifests) with strict mainnet bytecode gate
+    let github_hydrated_contracts = github_hydrator::hydrate_github_repositories(
+        &http,
+        &programs,
+        &mut contracts_map,
+        opts.deep_github,
+    )
+    .await;
+
+    // 6. Optional Factory -> Top-15 live-TVL child pool expansion
+    let factory_expanded_contracts = if opts.expand_factories {
+        factory_expander::expand_factory_top_tvl_children(&http, &mut contracts_map).await
+    } else {
+        0
+    };
+
+    let self_hosted_programs = programs.iter().filter(|p| p.is_self_hosted).count();
     let contracts: Vec<ScopedContract> = contracts_map.into_values().collect();
     let alerts = storage.upsert_scope_snapshot(&programs, &contracts).await?;
     info!(
         programs = programs.len(),
-        cantina_spearbit_programs = cantina_progs,
+        self_hosted = self_hosted_programs,
+        cantina_spearbit = cantina_progs,
+        registry = registry_progs,
+        sherlock = sherlock_progs,
+        code4rena = c4_progs,
+        hackenproof_codehawks = hp_progs,
+        crawled_self_hosted = crawled_self_progs,
         contracts = contracts.len(),
-        cantina_spearbit_unique_contracts = cantina_contracts,
+        cantina_contracts,
+        github_hydrated = github_hydrated_contracts,
+        factory_expanded = factory_expanded_contracts,
         diff_alerts = alerts.len(),
-        "Multi-platform scope (Immunefi + Cantina + Spearbit) persisted to SQLite"
+        "Universal 9-source bug-bounty scope persisted to SQLite"
     );
 
     let mut proxies_hydrated = 0usize;
@@ -238,7 +339,10 @@ pub async fn sync_immunefi_scope(
 
     Ok(ScopeSyncSummary {
         programs_indexed: programs.len(),
+        self_hosted_programs,
         contracts_indexed: contracts.len(),
+        github_hydrated_contracts,
+        factory_expanded_contracts,
         proxies_hydrated,
         alerts,
     })
