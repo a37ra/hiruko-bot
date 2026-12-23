@@ -3,7 +3,7 @@
 pub mod cantina;
 
 use anyhow::{Context, Result};
-use hiruko_common::{BountyProgram, Chain, RadarAlert, ScopedContract};
+use hiruko_common::{bounty_program_url, BountyProgram, Chain, RadarAlert, ScopedContract};
 use hiruko_storage::Storage;
 use reqwest::Client;
 use serde::Deserialize;
@@ -153,6 +153,10 @@ pub async fn sync_immunefi_scope(
             submission_fee_usd: 0,
             ecosystems,
             updated_date: rp.updated_date.unwrap_or_default(),
+            sources: "immunefi".to_string(),
+            submission_url: bounty_program_url(&rp.slug),
+            is_self_hosted: false,
+            github_repos: String::new(),
         });
 
         if let Some(assets) = rp.assets {
@@ -174,6 +178,7 @@ pub async fn sync_immunefi_scope(
                             description: a.description.unwrap_or_default(),
                             source_url: a.url,
                             proxy_impl: None,
+                            parent_factory: None,
                         });
                 }
             }
@@ -196,6 +201,7 @@ pub async fn sync_immunefi_scope(
                             description: desc.to_string(),
                             source_url: format!("https://solscan.io/account/{pid}"),
                             proxy_impl: None,
+                            parent_factory: None,
                         });
                 }
             }

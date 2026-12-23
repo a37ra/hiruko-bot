@@ -1,6 +1,6 @@
 # Hiruko
 
-**Multi-Platform DeFi Bug-Bounty Radar, Live Invariant Scanner & ZachXBT-Style Forensic Tracer in Rust.**
+**Multi-Platform DeFi Bug-Bounty Radar, Live Invariant Scanner & Forensic Tracer in Rust.**
 
 Hiruko aggregates deduplicated smart-contract scopes from **Immunefi, Cantina, and Spearbit** across **Ethereum, Arbitrum, Base, Optimism, and Solana**, maps upgradeable proxies on-chain, scans live protocol state for high-severity misconfigurations, generates verified source + 4-byte selector diffs on contract upgrades, and traces anomalous outflows backward to pre-hack gas funders and forward across peel chains and bridges.
 
@@ -15,7 +15,7 @@ Hiruko aggregates deduplicated smart-contract scopes from **Immunefi, Cantina, a
 | `hiruko-telegram` | Rate-limited Telegram client, alert formatter, and interactive bot (`/status`, `/findings`, `/high`, `/trace`, `/incidents`, `/top`, `/recent`). |
 | `hiruko-scope` | **Phase 0**: Deduplicated multi-platform indexer (`Immunefi` + `Cantina` bounties + `Spearbit` live competitions) + batched multi-slot proxy hydrator (`EIP-1967`, `Beacon`, `ZeppelinOS`, `EIP-1822`). |
 | `hiruko-scanner` | **Phase 2**: Read-only EVM & Solana state, linear EVM opcode, vault, AMM, oracle, and authority invariant scanner. |
-| `hiruko-tracer` | **Phase 3**: Real-time anomalous ERC-20 outflow watcher + ZachXBT-style backward gas-funder graph, sibling wallet clusterer, forward peel-chain tracker, and cross-chain bridge/mixer attribution engine. |
+| `hiruko-tracer` | **Phase 3**: Real-time anomalous ERC-20 outflow watcher + backward gas-funder graph, sibling wallet clusterer, forward peel-chain tracker, and cross-chain bridge/mixer attribution engine. |
 | `hiruko-watcher` | **Phase 1 + Daemon**: Real-time EVM & Solana upgrade watchers, Sourcify/Etherscan source + selector diff engine, post-upgrade auto-scan, and unified CLI. |
 
 ---
@@ -35,7 +35,7 @@ cargo build --release
 ./target/release/hiruko findings
 ./target/release/hiruko journal
 
-# Phase 3: run ZachXBT-style forensic gas-funder & peel-chain trace on any EVM or Solana address
+# Phase 3: run forensic gas-funder & peel-chain trace on any EVM or Solana address
 ./target/release/hiruko trace ethereum <address>
 ./target/release/hiruko trace solana <pubkey>
 

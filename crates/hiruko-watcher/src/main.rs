@@ -10,7 +10,7 @@ use custom_watchers::{
     spawn_spark_rewards_watcher,
 };
 use evm_watcher::{spawn_evm_chain_watcher, ScopeMap};
-use hiruko_common::{Chain, FindingSeverity, RadarAlert, ScopedContract};
+use hiruko_common::{private_watchers_enabled, Chain, FindingSeverity, RadarAlert, ScopedContract};
 use hiruko_scanner::{run_scope_invariant_scan, ScanOptions};
 use hiruko_scope::sync_immunefi_scope;
 use hiruko_storage::Storage;
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     let min_bounty: i64 = std::env::var("HIRUKO_MIN_BOUNTY_USD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(10_000);
+        .unwrap_or(1_000);
 
     match cmd {
         "sync" => {
@@ -157,7 +157,7 @@ async fn main() -> Result<()> {
         }
         "run" => run_daemon(db_url, min_bounty).await,
         _ => {
-            println!("Hiruko - DeFi Bug-Bounty Radar, Invariant Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--no-proxies] [--rehydrate]  Sync Immunefi + Cantina + Spearbit scopes (deduplicated)\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 ZachXBT forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
+            println!("Hiruko - DeFi Bug-Bounty Radar, Invariant Scanner & Forensic Tracer\n\nCommands:\n  hiruko sync [--no-proxies] [--rehydrate]  Sync Immunefi + Cantina + Spearbit scopes (deduplicated)\n  hiruko scan [--chain <c>] [--project <p>] [--limit <n>] [--concurrency <k>]\n                                            Run Phase 2 live invariant scanner & update FINDINGS_JOURNAL.md\n  hiruko findings [--all]                   Display top persisted invariant findings\n  hiruko journal                            Export findings & drain incidents to FINDINGS_JOURNAL.md\n  hiruko trace <chain> <address> [--json]   Run Phase 3 forensic gas-funder & peel-chain trace\n  hiruko diff <chain> <old_impl> <new_impl> Compare source & bytecode selectors of two contracts\n  hiruko run                                Start all watchers (Upgrades + Drains + Scanner + Telegram)");
             Ok(())
         }
     }
@@ -341,13 +341,17 @@ async fn run_daemon(db_url: String, min_bounty: i64) -> Result<()> {
         spawn_evm_drain_watcher(chain, scope.clone(), storage.clone(), alert_tx.clone());
     }
     spawn_solana_upgrade_watcher(scope.clone(), storage.clone(), alert_tx.clone());
-    spawn_robinhood_bounty_watcher(storage.clone(), alert_tx.clone());
-    spawn_pump_docs_watcher(storage.clone(), alert_tx.clone());
-    spawn_rysk_whitelist_watcher(storage.clone(), alert_tx.clone());
-    spawn_spark_rewards_watcher(storage.clone(), alert_tx.clone());
-    spawn_lending_radar_watcher(storage.clone(), alert_tx.clone());
 
-    info!("Hiruko radar active (Phase 0..3 + Robinhood + Pump Docs + Rysk Whitelist + SparkRewards + Lending Radar + Global Merkle/Role/Inflow across Ethereum, Arbitrum, Base, Optimism, Solana, HyperEVM, Robinhood). Press Ctrl+C to stop.");
+    if private_watchers_enabled() {
+        spawn_robinhood_bounty_watcher(storage.clone(), alert_tx.clone());
+        spawn_pump_docs_watcher(storage.clone(), alert_tx.clone());
+        spawn_rysk_whitelist_watcher(storage.clone(), alert_tx.clone());
+        spawn_spark_rewards_watcher(storage.clone(), alert_tx.clone());
+        spawn_lending_radar_watcher(storage.clone(), alert_tx.clone());
+        info!("Private custom watchers enabled via HIRUKO_ENABLE_PRIVATE_WATCHERS=true");
+    }
+
+    info!("Hiruko security radar active across Ethereum, Arbitrum, Base, Optimism, and Solana. Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down Hiruko");
     Ok(())

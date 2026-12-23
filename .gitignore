@@ -9,5 +9,9 @@
 *.key
 FINDINGS_JOURNAL.md
 *_JOURNAL.md
+*_report.txt
+custom_scopes.toml
+.sourcify_cache/
+SPARK_REWADS_REPOSITORY/
 /logs
 /data

@@ -1,4 +1,4 @@
-//! EVM ZachXBT-style forensic tracer:
+//! EVM forensic tracer:
 //! - Contract deployer & ENS resolution
 //! - Backward pre-hack gas funder walk (external + internal txs for Tornado/Railgun/Bridge funding)
 //! - Sibling cluster discovery from personal dispatcher wallets

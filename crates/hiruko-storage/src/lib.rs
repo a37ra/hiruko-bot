@@ -1,7 +1,7 @@
 use anyhow::Result;
 use hiruko_common::{
     bounty_program_url, BountyProgram, Chain, DrainIncident, FindingSeverity, ForensicTraceReport,
-    InvariantFinding, RadarAlert, ScopedContract,
+    InvariantFinding, ProtocolHack, RadarAlert, ScopedContract,
 };
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use std::collections::{HashMap, HashSet};
@@ -16,12 +16,17 @@ pub struct Storage {
 #[derive(Debug, Clone)]
 pub struct ScopeStats {
     pub total_programs: i64,
+    pub self_hosted_programs: i64,
     pub total_contracts: i64,
     pub known_proxies: i64,
     pub recorded_upgrades: i64,
     pub total_findings: i64,
     pub high_crit_findings: i64,
     pub recorded_incidents: i64,
+    pub indexed_hacks: i64,
+    pub latest_hack_date: Option<String>,
+    pub latest_hack_project: Option<String>,
+    pub latest_hack_amount_usd: i64,
     pub by_chain: Vec<(String, i64)>,
 }
 
@@ -102,6 +107,31 @@ impl Storage {
         )
         .execute(&self.pool)
         .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN sources TEXT NOT NULL DEFAULT 'immunefi'",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN submission_url TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN is_self_hosted INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE bounty_programs ADD COLUMN github_repos TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE scoped_contracts ADD COLUMN parent_factory TEXT",
+        )
+        .execute(&self.pool)
+        .await;
 
         sqlx::query(
             r#"
@@ -166,6 +196,41 @@ impl Storage {
                 trace_json TEXT NOT NULL,
                 detected_at_utc INTEGER NOT NULL
             );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let _ = sqlx::query(
+            "ALTER TABLE drain_incidents ADD COLUMN confidence_score INTEGER NOT NULL DEFAULT 75",
+        )
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE drain_incidents ADD COLUMN confidence_signals_json TEXT NOT NULL DEFAULT '[]'",
+        )
+        .execute(&self.pool)
+        .await;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS protocol_hacks (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_name TEXT NOT NULL,
+                canonical_key TEXT NOT NULL,
+                hack_date_utc INTEGER NOT NULL,
+                date_iso TEXT NOT NULL,
+                amount_usd INTEGER NOT NULL,
+                chains TEXT NOT NULL DEFAULT '',
+                classification TEXT NOT NULL DEFAULT '',
+                technique TEXT NOT NULL DEFAULT '',
+                target_type TEXT NOT NULL DEFAULT '',
+                bridge_hack INTEGER NOT NULL DEFAULT 0,
+                source_url TEXT NOT NULL DEFAULT '',
+                indexed_at_utc INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_protocol_hacks_date ON protocol_hacks(hack_date_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_protocol_hacks_key ON protocol_hacks(canonical_key);
             "#,
         )
         .execute(&self.pool)
@@ -254,10 +319,24 @@ impl Storage {
 
         let mut tx = self.pool.begin().await?;
         for p in programs {
+            let srcs = if p.sources.is_empty() {
+                "immunefi"
+            } else {
+                p.sources.as_str()
+            };
+            let sub_url = if p.submission_url.is_empty() {
+                bounty_program_url(&p.slug)
+            } else {
+                p.submission_url.clone()
+            };
             sqlx::query(
                 r#"
-                INSERT INTO bounty_programs (slug, project, max_bounty_usd, kyc_required, pay_to_submit, submission_fee_usd, ecosystems, updated_date, first_seen_utc, last_seen_utc)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                INSERT INTO bounty_programs (
+                    slug, project, max_bounty_usd, kyc_required, pay_to_submit, submission_fee_usd,
+                    ecosystems, updated_date, sources, submission_url, is_self_hosted, github_repos,
+                    first_seen_utc, last_seen_utc
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
                 ON CONFLICT(slug) DO UPDATE SET
                     project = excluded.project,
                     max_bounty_usd = excluded.max_bounty_usd,
@@ -266,6 +345,10 @@ impl Storage {
                     submission_fee_usd = excluded.submission_fee_usd,
                     ecosystems = excluded.ecosystems,
                     updated_date = excluded.updated_date,
+                    sources = excluded.sources,
+                    submission_url = excluded.submission_url,
+                    is_self_hosted = excluded.is_self_hosted,
+                    github_repos = excluded.github_repos,
                     last_seen_utc = excluded.last_seen_utc
                 "#,
             )
@@ -277,6 +360,10 @@ impl Storage {
             .bind(p.submission_fee_usd)
             .bind(&p.ecosystems)
             .bind(&p.updated_date)
+            .bind(srcs)
+            .bind(&sub_url)
+            .bind(if p.is_self_hosted { 1i64 } else { 0i64 })
+            .bind(&p.github_repos)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -293,8 +380,12 @@ impl Storage {
             }
             sqlx::query(
                 r#"
-                INSERT INTO scoped_contracts (chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl, first_seen_utc, last_seen_utc)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                INSERT INTO scoped_contracts (
+                    chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit,
+                    submission_fee_usd, description, source_url, proxy_impl, parent_factory,
+                    first_seen_utc, last_seen_utc
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
                 ON CONFLICT(chain, address) DO UPDATE SET
                     program_slug = excluded.program_slug,
                     project_name = excluded.project_name,
@@ -303,6 +394,7 @@ impl Storage {
                     submission_fee_usd = excluded.submission_fee_usd,
                     description = excluded.description,
                     source_url = excluded.source_url,
+                    parent_factory = COALESCE(excluded.parent_factory, scoped_contracts.parent_factory),
                     last_seen_utc = excluded.last_seen_utc
                 "#,
             )
@@ -316,6 +408,7 @@ impl Storage {
             .bind(&c.description)
             .bind(&c.source_url)
             .bind(&c.proxy_impl)
+            .bind(&c.parent_factory)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -369,10 +462,11 @@ impl Storage {
                 String,
                 String,
                 Option<String>,
+                Option<String>,
             ),
         >(
             r#"
-            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl, parent_factory
             FROM scoped_contracts
             ORDER BY pay_to_submit ASC, max_bounty_usd DESC
             "#,
@@ -381,7 +475,7 @@ impl Storage {
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr) in rows {
+        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr, parent_fac) in rows {
             if let Some(chain) = Chain::from_slug(&ch) {
                 out.push(ScopedContract {
                     chain,
@@ -394,6 +488,7 @@ impl Storage {
                     description: desc,
                     source_url: url,
                     proxy_impl: impl_addr,
+                    parent_factory: parent_fac,
                 });
             }
         }
@@ -414,10 +509,11 @@ impl Storage {
                 String,
                 String,
                 Option<String>,
+                Option<String>,
             ),
         >(
             r#"
-            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl
+            SELECT chain, address, program_slug, project_name, max_bounty_usd, pay_to_submit, submission_fee_usd, description, source_url, proxy_impl, parent_factory
             FROM scoped_contracts
             WHERE last_scanned_utc = 0
             ORDER BY pay_to_submit ASC, max_bounty_usd DESC
@@ -427,7 +523,7 @@ impl Storage {
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr) in rows {
+        for (ch, addr, slug, proj, max_b, paid, fee_usd, desc, url, impl_addr, parent_fac) in rows {
             if let Some(chain) = Chain::from_slug(&ch) {
                 out.push(ScopedContract {
                     chain,
@@ -440,6 +536,7 @@ impl Storage {
                     description: desc,
                     source_url: url,
                     proxy_impl: impl_addr,
+                    parent_factory: parent_fac,
                 });
             }
         }
@@ -522,6 +619,12 @@ impl Storage {
         let total_programs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bounty_programs")
             .fetch_one(&self.pool)
             .await?;
+        let self_hosted_programs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bounty_programs WHERE is_self_hosted != 0",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(0);
         let total_contracts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scoped_contracts")
             .fetch_one(&self.pool)
             .await?;
@@ -544,6 +647,16 @@ impl Storage {
         let recorded_incidents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drain_incidents")
             .fetch_one(&self.pool)
             .await?;
+        let indexed_hacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM protocol_hacks")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let latest_hack = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT date_iso, project_name, amount_usd FROM protocol_hacks ORDER BY hack_date_utc DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap_or(None);
         let by_chain = sqlx::query_as::<_, (String, i64)>(
             "SELECT chain, COUNT(*) FROM scoped_contracts GROUP BY chain ORDER BY COUNT(*) DESC",
         )
@@ -551,12 +664,17 @@ impl Storage {
         .await?;
         Ok(ScopeStats {
             total_programs,
+            self_hosted_programs,
             total_contracts,
             known_proxies,
             recorded_upgrades,
             total_findings,
             high_crit_findings,
             recorded_incidents,
+            indexed_hacks,
+            latest_hack_date: latest_hack.as_ref().map(|h| h.0.clone()),
+            latest_hack_project: latest_hack.as_ref().map(|h| h.1.clone()),
+            latest_hack_amount_usd: latest_hack.as_ref().map(|h| h.2).unwrap_or(0),
             by_chain,
         })
     }
@@ -678,14 +796,17 @@ impl Storage {
     pub async fn record_drain_incident(&self, inc: &DrainIncident) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let trace_json = serde_json::to_string(&inc.trace).unwrap_or_else(|_| "{}".to_string());
+        let sig_json =
+            serde_json::to_string(&inc.confidence_signals).unwrap_or_else(|_| "[]".to_string());
         let res = sqlx::query(
             r#"
             INSERT OR IGNORE INTO drain_incidents (
                 id, chain, program_slug, project_name, max_bounty_usd,
                 victim_contract, suspect_recipient, token_symbol, amount_usd,
-                tx_hash, block_num, trace_json, detected_at_utc
+                tx_hash, block_num, trace_json, confidence_score, confidence_signals_json,
+                detected_at_utc
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             "#,
         )
         .bind(&inc.id)
@@ -700,6 +821,8 @@ impl Storage {
         .bind(&inc.tx_hash)
         .bind(inc.block_num as i64)
         .bind(&trace_json)
+        .bind(inc.confidence_score as i64)
+        .bind(&sig_json)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -903,5 +1026,377 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn upsert_protocol_hacks(&self, hacks: &[ProtocolHack]) -> Result<usize> {
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        let mut inserted = 0usize;
+        for h in hacks {
+            sqlx::query(
+                r#"
+                INSERT INTO protocol_hacks (
+                    id, project_name, canonical_key, hack_date_utc, date_iso,
+                    amount_usd, chains, classification, technique, target_type,
+                    bridge_hack, source_url, indexed_at_utc
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ON CONFLICT(id) DO UPDATE SET
+                    amount_usd = excluded.amount_usd,
+                    chains = excluded.chains,
+                    classification = excluded.classification,
+                    technique = excluded.technique,
+                    source_url = excluded.source_url,
+                    indexed_at_utc = excluded.indexed_at_utc
+                "#,
+            )
+            .bind(&h.id)
+            .bind(&h.project_name)
+            .bind(&h.canonical_key)
+            .bind(h.hack_date_utc)
+            .bind(&h.date_iso)
+            .bind(h.amount_usd)
+            .bind(&h.chains)
+            .bind(&h.classification)
+            .bind(&h.technique)
+            .bind(&h.target_type)
+            .bind(if h.bridge_hack { 1i64 } else { 0i64 })
+            .bind(&h.source_url)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub async fn latest_hacks(&self, limit: i64) -> Result<Vec<ProtocolHack>> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+            ),
+        >(
+            r#"
+            SELECT id, project_name, canonical_key, hack_date_utc, date_iso,
+                   amount_usd, chains, classification, technique, target_type,
+                   bridge_hack, source_url
+            FROM protocol_hacks
+            ORDER BY hack_date_utc DESC, amount_usd DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url)| ProtocolHack {
+                    id,
+                    project_name: proj,
+                    canonical_key: key,
+                    hack_date_utc: ts,
+                    date_iso: iso,
+                    amount_usd: usd,
+                    chains,
+                    classification: cls,
+                    technique: tech,
+                    target_type: ttype,
+                    bridge_hack: br != 0,
+                    source_url: url,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn hacks_for_project(&self, query: &str, limit: i64) -> Result<Vec<ProtocolHack>> {
+        let q_clean: String = query
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
+        let key_pat = format!("%{}%", q_clean);
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+            ),
+        >(
+            r#"
+            SELECT id, project_name, canonical_key, hack_date_utc, date_iso,
+                   amount_usd, chains, classification, technique, target_type,
+                   bridge_hack, source_url
+            FROM protocol_hacks
+            WHERE LOWER(project_name) LIKE ?1 OR canonical_key LIKE ?2
+            ORDER BY hack_date_utc DESC, amount_usd DESC
+            LIMIT ?3
+            "#,
+        )
+        .bind(pattern)
+        .bind(key_pat)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, proj, key, ts, iso, usd, chains, cls, tech, ttype, br, url)| ProtocolHack {
+                    id,
+                    project_name: proj,
+                    canonical_key: key,
+                    hack_date_utc: ts,
+                    date_iso: iso,
+                    amount_usd: usd,
+                    chains,
+                    classification: cls,
+                    technique: tech,
+                    target_type: ttype,
+                    bridge_hack: br != 0,
+                    source_url: url,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn search_bounty_programs(
+        &self,
+        source_filter: Option<&str>,
+        chain_filter: Option<Chain>,
+        free_only: bool,
+        search_query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(BountyProgram, i64)>> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+            ),
+        >(
+            r#"
+            SELECT p.slug, p.project, p.max_bounty_usd, p.kyc_required, p.pay_to_submit,
+                   p.submission_fee_usd, p.ecosystems, p.updated_date, p.sources,
+                   p.submission_url, p.is_self_hosted, p.github_repos,
+                   COUNT(c.address) as cnt
+            FROM bounty_programs p
+            LEFT JOIN scoped_contracts c ON c.program_slug = p.slug
+            GROUP BY p.slug
+            ORDER BY p.max_bounty_usd DESC, cnt DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let chain_contracts: Option<HashSet<String>> = if let Some(ch) = chain_filter {
+            let slugs = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT program_slug FROM scoped_contracts WHERE chain = ?1",
+            )
+            .bind(ch.as_str())
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect();
+            Some(slugs)
+        } else {
+            None
+        };
+
+        let src_lc = source_filter.map(|s| s.trim().to_ascii_lowercase());
+        let q_lc = search_query.map(|s| s.trim().to_ascii_lowercase());
+
+        let mut out = Vec::new();
+        for (
+            slug,
+            project,
+            max_b,
+            kyc,
+            paid,
+            fee,
+            eco,
+            upd,
+            srcs,
+            sub_url,
+            self_h,
+            repos,
+            cnt,
+        ) in rows
+        {
+            if free_only && paid != 0 {
+                continue;
+            }
+            if let Some(ref allowed_slugs) = chain_contracts {
+                let eco_match = chain_filter
+                    .map(|ch| eco.to_ascii_lowercase().contains(ch.as_str()))
+                    .unwrap_or(false);
+                if !allowed_slugs.contains(&slug) && !eco_match {
+                    continue;
+                }
+            }
+            if let Some(ref sf) = src_lc {
+                if sf == "self-hosted" || sf == "self" || sf == "direct" {
+                    if self_h == 0 && !srcs.to_ascii_lowercase().contains("self") {
+                        continue;
+                    }
+                } else if !srcs.to_ascii_lowercase().contains(sf)
+                    && !slug.to_ascii_lowercase().starts_with(sf)
+                {
+                    continue;
+                }
+            }
+            if let Some(ref q) = q_lc {
+                if !project.to_ascii_lowercase().contains(q)
+                    && !slug.to_ascii_lowercase().contains(q)
+                    && !eco.to_ascii_lowercase().contains(q)
+                {
+                    continue;
+                }
+            }
+            out.push((
+                BountyProgram {
+                    slug,
+                    project,
+                    max_bounty_usd: max_b,
+                    kyc_required: kyc != 0,
+                    pay_to_submit: paid != 0,
+                    submission_fee_usd: fee,
+                    ecosystems: eco,
+                    updated_date: upd,
+                    sources: srcs,
+                    submission_url: sub_url,
+                    is_self_hosted: self_h != 0,
+                    github_repos: repos,
+                },
+                cnt,
+            ));
+            if out.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn schema_migrates_and_persists_multi_source_bounties_and_hacks() {
+        let storage = Storage::connect("sqlite::memory:").await.unwrap();
+        let progs = vec![
+            BountyProgram {
+                slug: "self:hyperliquid.xyz".to_string(),
+                project: "Hyperliquid".to_string(),
+                max_bounty_usd: 1_000_000,
+                kyc_required: false,
+                pay_to_submit: false,
+                submission_fee_usd: 0,
+                ecosystems: "ethereum,arbitrum".to_string(),
+                updated_date: "2026-12-01".to_string(),
+                sources: "self-hosted".to_string(),
+                submission_url: "https://hyperliquid.gitbook.io/hyperliquid-docs/bug-bounty".to_string(),
+                is_self_hosted: true,
+                github_repos: "https://github.com/hyperliquid-dex/node".to_string(),
+            },
+            BountyProgram {
+                slug: "morpho".to_string(),
+                project: "Morpho".to_string(),
+                max_bounty_usd: 2_500_000,
+                kyc_required: true,
+                pay_to_submit: false,
+                submission_fee_usd: 0,
+                ecosystems: "ethereum,base".to_string(),
+                updated_date: "2026-12-10".to_string(),
+                sources: "cantina,immunefi".to_string(),
+                submission_url: "https://cantina.xyz/bounties/morpho".to_string(),
+                is_self_hosted: false,
+                github_repos: "https://github.com/morpho-org/morpho-blue".to_string(),
+            },
+        ];
+        let contracts = vec![ScopedContract {
+            chain: Chain::Base,
+            address: "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb".to_string(),
+            program_slug: "morpho".to_string(),
+            project_name: "Morpho".to_string(),
+            max_bounty_usd: 2_500_000,
+            pay_to_submit: false,
+            submission_fee_usd: 0,
+            description: "Morpho Blue Singleton".to_string(),
+            source_url: "https://basescan.org/address/0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb".to_string(),
+            proxy_impl: None,
+            parent_factory: None,
+        }];
+        storage.upsert_scope_snapshot(&progs, &contracts).await.unwrap();
+
+        let hacks = vec![ProtocolHack {
+            id: "euler-2023-03-13".to_string(),
+            project_name: "Euler Finance".to_string(),
+            canonical_key: "eulerfinance".to_string(),
+            hack_date_utc: 1678665600,
+            date_iso: "2023-03-13".to_string(),
+            amount_usd: 197_000_000,
+            chains: "Ethereum".to_string(),
+            classification: "Flashloan".to_string(),
+            technique: "DonateToReserves Health Check Bypass".to_string(),
+            target_type: "DeFi Lending".to_string(),
+            bridge_hack: false,
+            source_url: "https://rekt.news/euler-rekt/".to_string(),
+        }];
+        storage.upsert_protocol_hacks(&hacks).await.unwrap();
+
+        let st = storage.stats().await.unwrap();
+        assert_eq!(st.total_programs, 2);
+        assert_eq!(st.self_hosted_programs, 1);
+        assert_eq!(st.indexed_hacks, 1);
+        assert_eq!(st.latest_hack_date.as_deref(), Some("2023-03-13"));
+
+        let sh = storage
+            .search_bounty_programs(Some("self-hosted"), None, true, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(sh.len(), 1);
+        assert_eq!(sh[0].0.project, "Hyperliquid");
+
+        let eh = storage.hacks_for_project("Euler", 5).await.unwrap();
+        assert_eq!(eh.len(), 1);
+        assert_eq!(eh[0].amount_usd, 197_000_000);
     }
 }

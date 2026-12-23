@@ -1,4 +1,4 @@
-//! Phase 3: ZachXBT-style Exploit Anomaly Detector & Forensic Fund-Flow / Gas-Funder Tracer.
+//! Phase 3: Exploit Anomaly Detector & Forensic Fund-Flow / Gas-Funder Tracer.
 
 pub mod drain_watcher;
 pub mod evm_tracer;
@@ -30,7 +30,7 @@ pub async fn trace_address(
     }
 }
 
-/// Formats a concise ZachXBT-style forensic trace dossier suitable for CLI and Telegram.
+/// Formats a concise forensic trace dossier suitable for CLI and Telegram.
 pub fn format_trace_dossier(rep: &ForensicTraceReport) -> String {
     let ch_str = rep
         .primary_chain

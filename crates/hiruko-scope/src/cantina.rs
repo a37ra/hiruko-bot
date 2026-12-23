@@ -3,7 +3,7 @@
 
 use crate::extract_chain_and_address;
 use anyhow::Result;
-use hiruko_common::{BountyProgram, Chain, ScopedContract};
+use hiruko_common::{bounty_program_url, BountyProgram, Chain, ScopedContract};
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -355,6 +355,10 @@ async fn fetch_and_merge_feed(
                     submission_fee_usd: cantina_fee_usd,
                     ecosystems: source_prefix.to_string(),
                     updated_date: entry.created_at.unwrap_or_default(),
+                    sources: source_prefix.to_string(),
+                    submission_url: bounty_program_url(&slug),
+                    is_self_hosted: false,
+                    github_repos: String::new(),
                 });
                 if !canon_name.is_empty() {
                     key_to_idx.insert(canon_name.clone(), idx);
@@ -432,6 +436,7 @@ async fn fetch_and_merge_feed(
                         description: truncate_desc(label),
                         source_url: src_url,
                         proxy_impl: None,
+                        parent_factory: None,
                     },
                 );
             }
@@ -457,6 +462,7 @@ async fn fetch_and_merge_feed(
                             description: desc.to_string(),
                             source_url: chain.explorer_address_url(addr),
                             proxy_impl: None,
+                            parent_factory: None,
                         },
                     );
                 }

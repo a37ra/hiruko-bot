@@ -22,12 +22,22 @@ impl Chain {
         }
     }
 
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Chain::Ethereum => "ETH",
+            Chain::Arbitrum => "ARB",
+            Chain::Base => "BASE",
+            Chain::Optimism => "OP",
+            Chain::Solana => "SOL",
+        }
+    }
+
     pub fn from_slug(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "ethereum" | "eth" | "mainnet" => Some(Chain::Ethereum),
-            "arbitrum" | "arb" => Some(Chain::Arbitrum),
+            "arbitrum" | "arb" | "arbitrum-one" => Some(Chain::Arbitrum),
             "base" => Some(Chain::Base),
-            "optimism" | "op" | "opt" => Some(Chain::Optimism),
+            "optimism" | "op" | "opt" | "optimistic-ethereum" => Some(Chain::Optimism),
             "solana" | "sol" => Some(Chain::Solana),
             _ => None,
         }
@@ -43,6 +53,16 @@ impl Chain {
         }
     }
 
+    pub fn from_evm_chain_id(id: u64) -> Option<Self> {
+        match id {
+            1 => Some(Chain::Ethereum),
+            42161 => Some(Chain::Arbitrum),
+            8453 => Some(Chain::Base),
+            10 => Some(Chain::Optimism),
+            _ => None,
+        }
+    }
+
     pub fn evm_chains() -> &'static [Chain] {
         &[Chain::Ethereum, Chain::Arbitrum, Chain::Base, Chain::Optimism]
     }
@@ -51,8 +71,8 @@ impl Chain {
         let (env_key, default_url) = match self {
             Chain::Ethereum => ("ETH_RPC_URL", "https://ethereum-rpc.publicnode.com"),
             Chain::Arbitrum => ("ARB_RPC_URL", "https://arb1.arbitrum.io/rpc"),
-            Chain::Base => ("BASE_RPC_URL", "https://mainnet.base.org"),
-            Chain::Optimism => ("OPT_RPC_URL", "https://mainnet.optimism.io"),
+            Chain::Base => ("BASE_RPC_URL", "https://base-rpc.publicnode.com"),
+            Chain::Optimism => ("OPT_RPC_URL", "https://optimism-rpc.publicnode.com"),
             Chain::Solana => ("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"),
         };
         std::env::var(env_key)
@@ -65,8 +85,8 @@ impl Chain {
         match self {
             Chain::Ethereum => Some("https://eth.merkle.io"),
             Chain::Arbitrum => Some("https://arbitrum-one-rpc.publicnode.com"),
-            Chain::Base => Some("https://base-rpc.publicnode.com"),
-            Chain::Optimism => Some("https://optimism-rpc.publicnode.com"),
+            Chain::Base => Some("https://mainnet.base.org"),
+            Chain::Optimism => Some("https://mainnet.optimism.io"),
             Chain::Solana => Some("https://api.mainnet-beta.solana.com"),
         }
     }
@@ -112,11 +132,37 @@ impl fmt::Display for Chain {
     }
 }
 
+/// Returns `true` only when `HIRUKO_ENABLE_PRIVATE_WATCHERS` is explicitly enabled (`1`, `true`, `yes`).
+pub fn private_watchers_enabled() -> bool {
+    std::env::var("HIRUKO_ENABLE_PRIVATE_WATCHERS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 pub fn bounty_program_url(slug: &str) -> String {
     if let Some(id) = slug.strip_prefix("cantina:") {
         format!("https://cantina.xyz/bounties/{id}")
     } else if let Some(id) = slug.strip_prefix("spearbit:") {
         format!("https://cantina.xyz/competitions/{id}")
+    } else if let Some(id) = slug.strip_prefix("sherlock:") {
+        format!("https://audits.sherlock.xyz/contests/{id}")
+    } else if let Some(id) = slug.strip_prefix("code4rena:") {
+        format!("https://code4rena.com/audits/{id}")
+    } else if let Some(id) = slug.strip_prefix("hackenproof:") {
+        format!("https://hackenproof.com/programs/{id}")
+    } else if let Some(_id) = slug.strip_prefix("hats:") {
+        "https://app.hats.finance/vulnerability".to_string()
+    } else if let Some(id) = slug.strip_prefix("codehawks:") {
+        format!("https://codehawks.cyfrin.io/c/{id}")
+    } else if let Some(rest) = slug.strip_prefix("self:") {
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            rest.to_string()
+        } else {
+            format!("https://{rest}")
+        }
+    } else if let Some(rest) = slug.strip_prefix("custom:") {
+        format!("custom://{rest}")
     } else {
         format!("https://immunefi.com/bug-bounty/{slug}/")
     }
@@ -132,7 +178,17 @@ pub fn format_fee_badge(pay_to_submit: bool, submission_fee_usd: i64) -> String 
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectorCategory {
+    Oracle,
+    VaultLending,
+    EvmBytecodeProxy,
+    HirukoSignature,
+    SolanaRuntime,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BountyProgram {
     pub slug: String,
     pub project: String,
@@ -144,6 +200,28 @@ pub struct BountyProgram {
     pub submission_fee_usd: i64,
     pub ecosystems: String,
     pub updated_date: String,
+    /// Comma-separated platforms where this bounty is active (e.g. `"immunefi,cantina,self-hosted"`).
+    #[serde(default)]
+    pub sources: String,
+    /// Direct submission or policy URL (e.g. `SECURITY.md`, `security.txt`, or platform page).
+    #[serde(default)]
+    pub submission_url: String,
+    /// True when the program is self-hosted directly by the protocol outside bounty marketplaces.
+    #[serde(default)]
+    pub is_self_hosted: bool,
+    /// Comma-separated GitHub repository URLs discovered for mainnet address hydration.
+    #[serde(default)]
+    pub github_repos: String,
+}
+
+impl BountyProgram {
+    pub fn effective_url(&self) -> String {
+        if !self.submission_url.trim().is_empty() {
+            self.submission_url.clone()
+        } else {
+            bounty_program_url(&self.slug)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +239,9 @@ pub struct ScopedContract {
     pub description: String,
     pub source_url: String,
     pub proxy_impl: Option<String>,
+    /// Populated when this contract was auto-expanded from an in-scope Factory / Registry.
+    #[serde(default)]
+    pub parent_factory: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -295,6 +376,19 @@ pub struct ForensicTraceReport {
     pub forward_hops: Vec<TraceEdge>,
     pub detected_patterns: Vec<String>,
     pub cross_chain_presence: Vec<CrossChainFootprint>,
+    /// 24-hour UTC transaction distribution (`0..24`) for operator timezone estimation.
+    #[serde(default)]
+    pub utc_hour_histogram: Vec<u32>,
+    #[serde(default)]
+    pub estimated_operator_tz: Option<String>,
+    #[serde(default)]
+    pub opsec_leaks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExploitConfidence {
+    pub score: u8,
+    pub signals: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +405,27 @@ pub struct DrainIncident {
     pub tx_hash: String,
     pub block_num: u64,
     pub trace: ForensicTraceReport,
+    #[serde(default)]
+    pub confidence_score: u8,
+    #[serde(default)]
+    pub confidence_signals: Vec<String>,
+}
+
+/// Verified historical or live DeFi exploit record with exact date, loss USD, and attack vector.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProtocolHack {
+    pub id: String,
+    pub project_name: String,
+    pub canonical_key: String,
+    pub hack_date_utc: i64,
+    pub date_iso: String,
+    pub amount_usd: i64,
+    pub chains: String,
+    pub classification: String,
+    pub technique: String,
+    pub target_type: String,
+    pub bridge_hack: bool,
+    pub source_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

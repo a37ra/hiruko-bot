@@ -1,7 +1,7 @@
 //! Real-time EVM anomalous liquidity outflow / exploit detector.
 //! Subscribes to canonical liquid ERC-20 `Transfer` logs, filters `from` against the in-scope
 //! contract map in O(1) RAM, strictly eliminates DEX swaps, aggregators, verified routers/Safes,
-//! and minor whale withdrawals (<20% of pool), and runs a ZachXBT forensic trace on real exploits.
+//! and minor whale withdrawals (<20% of pool), and runs a forensic trace on real exploits.
 
 use crate::labels::lookup_entity;
 use crate::trace_address;
@@ -356,7 +356,7 @@ async fn handle_transfer_frame(
         token = asset.symbol,
         usd = net_drain_usd,
         tx = %tx_hash,
-        "CONFIRMED ANOMALOUS EXPLOIT OUTFLOW - LAUNCHING ZACHXBT FORENSIC TRACE"
+        "CONFIRMED ANOMALOUS EXPLOIT OUTFLOW - LAUNCHING FORENSIC TRACE"
     );
 
     let trace = trace_address(http, chain, &to_addr)
@@ -377,6 +377,8 @@ async fn handle_transfer_frame(
         tx_hash,
         block_num,
         trace,
+        confidence_score: 75,
+        confidence_signals: vec!["net_outflow_verified".to_string()],
     };
 
     if storage.record_drain_incident(&incident).await.unwrap_or(false) {
@@ -631,6 +633,7 @@ mod tests {
             description: "SparkRewards Merkle Distributor".to_string(),
             source_url: String::new(),
             proxy_impl: None,
+            parent_factory: None,
         };
         assert!(is_reward_distributor_contract(&sc));
 

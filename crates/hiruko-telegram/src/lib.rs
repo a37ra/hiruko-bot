@@ -1,5 +1,7 @@
 use anyhow::{anyhow, Result};
-use hiruko_common::{bounty_program_url, format_fee_badge, Chain, RadarAlert};
+use hiruko_common::{
+    bounty_program_url, format_fee_badge, private_watchers_enabled, Chain, RadarAlert,
+};
 use hiruko_storage::Storage;
 use hiruko_tracer::{build_tracer_http, format_trace_dossier, trace_address};
 use reqwest::Client;
@@ -371,19 +373,39 @@ async fn handle_command_line(line: &str, storage: &Storage) -> Option<String> {
         .unwrap_or("");
 
     match cmd {
-        "/start" | "/help" => Some(
-            "Hiruko - DeFi Bug-Bounty Radar & Forensic Tracer\n\nCommands:\n/status - Scope, findings & drain counters\n/rh - Live Robinhood Chain submitted bounty watch state\n/watches - Live Pump docs, Rysk, SparkRewards & Lending Radar status\n/lending - Top 15 fresh Lending/CDP/Perp targets ($1M-$50M TVL)\n/findings - Top invariant & bytecode findings\n/high - Strictly HIGH & CRITICAL findings\n/trace <chain> <address> - Run live ZachXBT forensic trace\n/incidents - Recent anomalous outflow incidents\n/top - Top bounty programs (Immunefi + Cantina + Spearbit)\n/recent - Latest detected contract upgrades\n/help - Show this message"
-                .to_string(),
-        ),
-        "/lending" => match storage.get_kv("lending_radar_top").await {
+        "/start" | "/help" => {
+            let mut msg = String::from(
+                "Hiruko - DeFi Bug-Bounty Radar, Edge-Case Scanner & Forensic Tracer\n\nCommands:\n\
+                 /status - Scope, findings, upgrades & hack intelligence counters\n\
+                 /findings - Top invariant & bytecode findings\n\
+                 /high - Strictly HIGH & CRITICAL findings\n\
+                 /trace <chain> <address> - Run live forensic trace\n\
+                 /incidents - Recent anomalous outflow incidents\n\
+                 /top - Top watched bounty programs\n\
+                 /recent - Latest detected contract upgrades\n\
+                 /help - Show this message",
+            );
+            if private_watchers_enabled() {
+                msg.push_str(
+                    "\n\nPrivate Watchers:\n\
+                     /rh - Live Robinhood Chain watch\n\
+                     /watches - Custom watchers status\n\
+                     /lending - Fresh Lending/CDP targets",
+                );
+            }
+            Some(msg)
+        }
+        "/lending" if private_watchers_enabled() => match storage.get_kv("lending_radar_top").await {
             Ok(Some(txt)) => Some(txt),
             _ => Some("Liquidation Opportunity Radar is initializing first DefiLlama scan...".to_string()),
         },
-        "/rh" | "/robinhood" => match storage.get_kv("robinhood_monitor_summary").await {
-            Ok(Some(txt)) => Some(txt),
-            _ => Some("Robinhood Chain monitor is initializing first snapshot...".to_string()),
-        },
-        "/watches" => {
+        "/rh" | "/robinhood" if private_watchers_enabled() => {
+            match storage.get_kv("robinhood_monitor_summary").await {
+                Ok(Some(txt)) => Some(txt),
+                _ => Some("Robinhood Chain monitor is initializing first snapshot...".to_string()),
+            }
+        }
+        "/watches" if private_watchers_enabled() => {
             let pump = storage
                 .get_kv("pump_docs_status")
                 .await
