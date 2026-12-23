@@ -223,6 +223,14 @@ pub async fn trace_evm_address(
                 break;
             }
         }
+        // Stop backward walk if funder is a high-volume hub (hot wallet / bridge relayer / dispenser)
+        if hop < 3 && is_high_volume_hub(http, chain, &funder, &rep.backward_hops.last().map(|e| e.amount_display.as_str()).unwrap_or("")).await {
+            push_unique(
+                &mut rep.detected_patterns,
+                format!("HIGH_VOLUME_FUNDER_HUB ({})", funder),
+            );
+            break;
+        }
         if !visited_back.insert(funder.clone()) {
             break;
         }
@@ -323,11 +331,72 @@ pub async fn trace_evm_address(
     }
     rep.cross_chain_presence = footprints;
 
-    // 6. 24h UTC operator timezone & OpSec leak fingerprinting
+    // 6. Normalize labels consistently across all edges so Explorer quirks don't drop `[SafeProxy]` on duplicate addresses
+    normalize_edge_labels(&mut rep);
+
+    // 7. 24h UTC operator timezone & OpSec leak fingerprinting
     let activity_ts = collect_recent_tx_timestamps(http, bs_base, &eoa_anchor).await;
     compute_timezone_and_opsec(&mut rep, &activity_ts);
 
     Ok(rep)
+}
+
+fn normalize_edge_labels(rep: &mut ForensicTraceReport) {
+    let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(ref lbl) = rep.subject_label {
+        cache.insert(rep.subject_address.clone(), lbl.clone());
+    }
+    for e in rep.backward_hops.iter().chain(rep.forward_hops.iter()) {
+        if let Some(ref l) = e.from_label {
+            cache.entry(e.from.clone()).or_insert_with(|| l.clone());
+        }
+        if let Some(ref l) = e.to_label {
+            cache.entry(e.to.clone()).or_insert_with(|| l.clone());
+        }
+    }
+    for e in rep.backward_hops.iter_mut().chain(rep.forward_hops.iter_mut()) {
+        if e.from_label.is_none() {
+            e.from_label = cache.get(&e.from).cloned();
+        }
+        if e.to_label.is_none() {
+            e.to_label = cache.get(&e.to).cloned();
+        }
+    }
+}
+
+async fn is_high_volume_hub(http: &Client, chain: Chain, addr: &str, amount_display: &str) -> bool {
+    // Huge single transfer >= 100 ETH in backward funding is almost always an exchange/bridge/treasury hot wallet
+    if let Some(num_str) = amount_display.strip_suffix(" ETH") {
+        if let Ok(eth_val) = num_str.trim().parse::<f64>() {
+            if eth_val >= 100.0 {
+                return true;
+            }
+        }
+    }
+    let rpc_url = chain.rpc_url();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionCount",
+        "params": [addr, "latest"]
+    });
+    let Ok(resp) = http
+        .post(&rpc_url)
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&req)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return false;
+    };
+    let nonce = val["result"]
+        .as_str()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
+    nonce >= 500
 }
 
 async fn collect_recent_tx_timestamps(http: &Client, bs_base: &str, addr: &str) -> Vec<u64> {

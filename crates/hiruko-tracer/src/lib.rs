@@ -98,7 +98,7 @@ pub fn format_trace_dossier(rep: &ForensicTraceReport) -> String {
             out.push_str(&format!(
                 "  [Hop {}] {}{} -> {} ({} - {})\n",
                 e.hop,
-                short_id(&e.from),
+                e.from,
                 f_tag,
                 short_id(&e.to),
                 e.amount_display,
@@ -126,7 +126,7 @@ pub fn format_trace_dossier(rep: &ForensicTraceReport) -> String {
                 "  [Hop {}] {} -> {}{} ({})\n",
                 e.hop,
                 short_id(&e.from),
-                short_id(&e.to),
+                e.to,
                 t_tag,
                 e.amount_display
             ));

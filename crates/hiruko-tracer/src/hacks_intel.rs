@@ -375,12 +375,18 @@ pub fn format_latest_hacks_report(hacks: &[ProtocolHack], now_ts: i64) -> String
         .filter(|h| h.hack_date_utc >= cutoff_30d)
         .fold((0usize, 0i64), |(c, u), h| (c + 1, u.saturating_add(h.amount_usd)));
 
+    let latest_loss = if latest.amount_usd > 0 {
+        format!("${}", fmt_usd_commas(latest.amount_usd))
+    } else {
+        "Undisclosed".to_string()
+    };
+
     let mut out = format!(
-        "DeFi Hack Intelligence Feed\nLatest Verified Exploit: {} on {} ({}) - ${}\nTrailing 30d Window (in sample): {} incident(s), ${} lost\n\nRecent Exploits:\n",
+        "DeFi Hack Intelligence Feed\nLatest Verified Exploit: {} on {} ({}) - {}\nTrailing 30d Window (in sample): {} incident(s), ${} lost\n\nRecent Exploits:\n",
         latest.project_name,
         latest.date_iso,
         age_badge,
-        fmt_usd_commas(latest.amount_usd),
+        latest_loss,
         cnt_30d,
         fmt_usd_commas(usd_30d)
     );
@@ -399,14 +405,19 @@ pub fn format_latest_hacks_report(hacks: &[ProtocolHack], now_ts: i64) -> String
             h.chains.as_str()
         };
         let br_tag = if h.bridge_hack { " [BRIDGE]" } else { "" };
+        let loss_str = if h.amount_usd > 0 {
+            format!("${}", fmt_usd_commas(h.amount_usd))
+        } else {
+            "Undisclosed".to_string()
+        };
         out.push_str(&format!(
-            "  - [{} | {:>3}d ago] {} ({}){}: ${} | {}\n",
+            "  - [{} | {:>3}d ago] {} ({}){}: {} | {}\n",
             h.date_iso,
             d_ago,
             h.project_name,
             ch_str,
             br_tag,
-            fmt_usd_commas(h.amount_usd),
+            loss_str,
             vec_str
         ));
         if !h.attacker_address.is_empty() || !h.victim_address.is_empty() {
@@ -459,11 +470,16 @@ pub fn format_project_hack_history(query: &str, hacks: &[ProtocolHack], now_ts: 
         } else {
             "Unspecified vector"
         };
+        let loss_str = if h.amount_usd > 0 {
+            format!("${}", fmt_usd_commas(h.amount_usd))
+        } else {
+            "Undisclosed".to_string()
+        };
         out.push_str(&format!(
-            "  * {} | {} | ${} | {} | {}\n",
+            "  * {} | {} | {} | {} | {}\n",
             h.date_iso,
             h.project_name,
-            fmt_usd_commas(h.amount_usd),
+            loss_str,
             if h.chains.is_empty() { "Multi" } else { &h.chains },
             vector
         ));
