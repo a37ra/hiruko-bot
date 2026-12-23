@@ -5,7 +5,7 @@ use crate::solana_edge_checks::{
     evaluate_spl_vault_findings, evaluate_squads_multisig_finding, evaluate_token2022_mint_findings,
     inspect_pyth_price_update_v2, inspect_switchboard_v2_aggregator, make_sol_finding,
     parse_address_lookup_table, parse_anchor_idl_account, parse_bpf_buffer_account,
-    parse_spl_token_account, parse_squads_multisig, parse_token2022_mint, short_sol_pk,
+    is_on_curve, parse_spl_token_account, parse_squads_multisig, parse_token2022_mint, short_sol_pk,
     ADDRESS_LOOKUP_TABLE_PROGRAM, PYTH_RECEIVER_PROGRAM, SPL_TOKEN_2022_PROGRAM, SPL_TOKEN_PROGRAM,
     SQUADS_V3_PROGRAM, SQUADS_V4_PROGRAM, SWITCHBOARD_V2_PROGRAM,
 };
@@ -263,7 +263,9 @@ pub async fn scan_solana_contract(http: &Client, c: &ScopedContract) -> Result<S
                 }
             } else if auth_owner == SYSTEM_PROGRAM {
                 match inspect_multisig_governance(http, &rpc_url, &auth_pk).await {
-                    MultisigResolution::DirectEoa => {
+                    // Only a key that lies on the ed25519 curve can be a plain wallet.
+                    // Off-curve authorities are PDAs (Squads vaults, governance treasuries).
+                    MultisigResolution::DirectEoa if is_on_curve(&auth_pk) => {
                         let sev = if c.max_bounty_usd >= 250_000 || is_recent_hotfix {
                             FindingSeverity::High
                         } else {
@@ -314,7 +316,7 @@ pub async fn scan_solana_contract(http: &Client, c: &ScopedContract) -> Result<S
                             }
                         }
                     }
-                    MultisigResolution::GovernedOrUnknown => {}
+                    MultisigResolution::DirectEoa | MultisigResolution::GovernedOrUnknown => {}
                 }
             }
         }
@@ -482,7 +484,7 @@ async fn is_direct_system_eoa(http: &Client, rpc_url: &str, pk: &str) -> bool {
     let Ok(Some(acct)) = get_account_full_or_slice(http, rpc_url, pk, Some(16)).await else {
         return false;
     };
-    if acct["owner"].as_str().unwrap_or("") != SYSTEM_PROGRAM {
+    if acct["owner"].as_str().unwrap_or("") != SYSTEM_PROGRAM || !is_on_curve(pk) {
         return false;
     }
     matches!(

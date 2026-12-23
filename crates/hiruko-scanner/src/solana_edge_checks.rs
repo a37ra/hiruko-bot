@@ -142,6 +142,18 @@ pub fn find_program_address(seeds: &[&[u8]], program_id: &[u8; 32]) -> Option<([
     None
 }
 
+/// True when the 32-byte pubkey lies on the ed25519 curve, i.e. it can have a private key (a wallet).
+/// Program Derived Addresses (Squads vaults, governance treasuries) are always off-curve.
+pub fn is_on_curve(pk_b58: &str) -> bool {
+    let Ok(raw) = bs58::decode(pk_b58).into_vec() else {
+        return false;
+    };
+    let Ok(bytes) = <[u8; 32]>::try_from(raw.as_slice()) else {
+        return false;
+    };
+    CompressedEdwardsY(bytes).decompress().is_some()
+}
+
 /// Parses an on-chain Anchor `IdlAccount` (`8B disc + 32B authority + u32 LE data_len + zlib JSON`).
 pub fn parse_anchor_idl_account(data: &[u8]) -> Option<(String, Value)> {
     if data.len() < 45 {
@@ -1296,6 +1308,19 @@ mod tests {
         assert_eq!(alt_rep.deactivation_slot, u64::MAX);
         assert!(alt_rep.authority.is_some());
         assert_eq!(alt_rep.entry_count, 2);
+    }
+
+    #[test]
+    fn separates_wallets_from_pdas_by_curve_membership() {
+        let prog = bs58::decode("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD")
+            .into_vec()
+            .unwrap();
+        let mut prog_bytes = [0u8; 32];
+        prog_bytes.copy_from_slice(&prog);
+        let (pda, _) = find_program_address(&[b"vault"], &prog_bytes).unwrap();
+        assert!(!is_on_curve(&bs58::encode(pda).into_string()));
+        assert!(is_on_curve("5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9"));
+        assert!(!is_on_curve("not-a-key"));
     }
 
     #[test]
