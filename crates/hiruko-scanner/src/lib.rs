@@ -6,6 +6,7 @@ pub mod evm_edge_checks;
 pub mod oracle_vault_checks;
 pub mod rpc;
 pub mod solana_checks;
+pub mod solana_edge_checks;
 
 use anyhow::Result;
 use evm_checks::scan_evm_contract;

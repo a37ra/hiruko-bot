@@ -34,3 +34,6 @@ hex = "0.4"
 base64 = "0.22"
 bs58 = "0.5"
 toml = "0.8"
+flate2 = "1.0"
+sha2 = "0.10"
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
