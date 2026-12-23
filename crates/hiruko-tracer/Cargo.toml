@@ -16,4 +16,6 @@ futures-util.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 hex.workspace = true
+base64.workspace = true
+bs58.workspace = true
 chrono.workspace = true

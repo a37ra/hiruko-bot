@@ -675,6 +675,8 @@ name = "hiruko-tracer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "bs58",
  "chrono",
  "futures-util",
  "hex",

@@ -6,16 +6,102 @@
 use crate::labels::lookup_entity;
 use crate::trace_address;
 use hiruko_common::{
-    ws::run_resilient_ws_loop, Chain, DrainIncident, EntityCategory, RadarAlert, ScopedContract,
+    ws::run_resilient_ws_loop, Chain, DrainIncident, EntityCategory, ExploitConfidence, RadarAlert,
+    ScopedContract,
 };
 use hiruko_storage::Storage;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::info;
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiveAssetPrices {
+    pub eth_usd: u64,
+    pub btc_usd: u64,
+    pub sol_usd: u64,
+    pub op_usd: u64,
+}
+
+impl Default for LiveAssetPrices {
+    fn default() -> Self {
+        Self {
+            eth_usd: 2_500,
+            btc_usd: 65_000,
+            sol_usd: 150,
+            op_usd: 1,
+        }
+    }
+}
+
+/// Fetches live USD spot prices from DefiLlama Coins API with a 60-second in-memory cache.
+pub async fn fetch_live_prices(http: &Client) -> LiveAssetPrices {
+    static CACHE: OnceLock<Mutex<(Instant, LiveAssetPrices)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or_else(Instant::now),
+            LiveAssetPrices::default(),
+        ))
+    });
+    {
+        let guard = lock.lock().await;
+        if guard.0.elapsed() < Duration::from_secs(60) {
+            return guard.1;
+        }
+    }
+
+    let url = "https://coins.llama.fi/prices/current/coingecko:ethereum,coingecko:bitcoin,coingecko:solana,coingecko:optimism";
+    let mut updated = LiveAssetPrices::default();
+    if let Ok(resp) = http.get(url).timeout(Duration::from_secs(6)).send().await {
+        if let Ok(v) = resp.json::<Value>().await {
+            let coins = &v["coins"];
+            if let Some(p) = coins["coingecko:ethereum"]["price"].as_f64() {
+                if p > 10.0 {
+                    updated.eth_usd = p.round() as u64;
+                }
+            }
+            if let Some(p) = coins["coingecko:bitcoin"]["price"].as_f64() {
+                if p > 100.0 {
+                    updated.btc_usd = p.round() as u64;
+                }
+            }
+            if let Some(p) = coins["coingecko:solana"]["price"].as_f64() {
+                if p > 1.0 {
+                    updated.sol_usd = p.round() as u64;
+                }
+            }
+            if let Some(p) = coins["coingecko:optimism"]["price"].as_f64() {
+                if p >= 0.5 {
+                    updated.op_usd = p.round().max(1.0) as u64;
+                }
+            }
+        }
+    }
+    let mut guard = lock.lock().await;
+    *guard = (Instant::now(), updated);
+    updated
+}
+
+/// Flashloan event topics (`Aave V2/V3`, `Balancer V2`, `Morpho Blue`, `Uniswap V3 Flash`).
+const FLASHLOAN_TOPICS: &[&str] = &[
+    "0xefefaba5e921573100900a3ad9cf29f222d995fb3b6045797eaea7521bd8d6f0", // Aave V3 FlashLoan
+    "0x631042c832b07452973831137f2d73e395028b44b250dedc5abb0ee766e168ac", // Aave V2 FlashLoan
+    "0x0d7d75e01ab95780d3cd1c8ec0dd6c2ce19e3a20427eec8bf53283b6fb8e95f0", // Balancer V2 FlashLoan
+    "0xc76f1b4fe4396ac07a9fa55a415d4ca430e72651d37d3401f3bed7cb13fc4f12", // Morpho Blue FlashLoan
+    "0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633", // Uniswap V3 Flash
+];
+
+/// Emergency pause / upgrade / ownership takeover topics during active exploit window.
+const EMERGENCY_ADMIN_TOPICS: &[&str] = &[
+    "0x62e78cea01bee320cd4e420270b5ea74000d11b0c9f74754ebdbfc544b05a258", // Paused(address)
+    "0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b", // Upgraded(address)
+    "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0", // OwnershipTransferred
+];
 
 pub const TOPIC_ERC20_TRANSFER: &str =
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -127,7 +213,7 @@ pub fn spawn_evm_drain_watcher(
     let min_drain_usd: u128 = std::env::var("HIRUKO_DRAIN_MIN_USD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1_500_000);
+        .unwrap_or(100_000);
     let min_inflow_usd: u128 = std::env::var("HIRUKO_INFLOW_MIN_USD")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -291,12 +377,14 @@ async fn handle_transfer_frame(
         }
     }
 
+    let prices = fetch_live_prices(http).await;
     let raw_amount = parse_hex_u128(log["data"].as_str().unwrap_or("0x0"));
     let scale = 10u128.saturating_pow(asset.decimals);
+    let asset_price = live_price_for_asset(asset, prices);
     let usd_est = raw_amount
-        .saturating_mul(asset.approx_usd_price as u128)
+        .saturating_mul(asset_price as u128)
         / scale.max(1);
-    if usd_est < 100_000 {
+    if usd_est < 50_000 {
         return;
     }
 
@@ -332,21 +420,45 @@ async fn handle_transfer_frame(
         return;
     }
 
-    // 2. Strict Exploit Verification: reject DEX/CoW swaps, Safe/Zodiac multisig txs,
-    //    verified routers, and routine <25% pool withdrawals!
-    let Some(net_drain_usd) = verify_true_exploit_outflow(
+    // 2. Strict Exploit Verification + multi-signal ExploitConfidence scoring (0..100)
+    let Some((net_drain_usd, mut confidence)) = verify_true_exploit_outflow(
         http,
         chain,
         &tx_hash,
         &from_addr,
         asset,
         assets,
+        prices,
         min_drain_usd,
     )
     .await
     else {
         return;
     };
+
+    let trace = trace_address(http, chain, &to_addr)
+        .await
+        .unwrap_or_default();
+    let _ = storage.save_trace_report(chain, &trace).await;
+
+    if trace.forward_hops.iter().any(|e| {
+        lookup_entity(&e.to).is_some_and(|t| {
+            matches!(
+                t.category,
+                EntityCategory::MixerPrivacy
+                    | EntityCategory::InstantSwap
+                    | EntityCategory::Bridge
+            )
+        })
+    }) {
+        confidence.score = confidence.score.saturating_add(20).min(100);
+        confidence.signals.push("mixer_swap_or_bridge_exit".to_string());
+    }
+
+    let min_confidence = if net_drain_usd >= 1_000_000 { 45 } else { 60 };
+    if confidence.score < min_confidence {
+        return;
+    }
 
     info!(
         chain = %chain,
@@ -355,14 +467,10 @@ async fn handle_transfer_frame(
         suspect = %to_addr,
         token = asset.symbol,
         usd = net_drain_usd,
+        confidence = confidence.score,
         tx = %tx_hash,
         "CONFIRMED ANOMALOUS EXPLOIT OUTFLOW - LAUNCHING FORENSIC TRACE"
     );
-
-    let trace = trace_address(http, chain, &to_addr)
-        .await
-        .unwrap_or_default();
-    let _ = storage.save_trace_report(chain, &trace).await;
 
     let incident = DrainIncident {
         id: format!("{}:{}:{}:{}", chain.as_str(), tx_hash, from_addr, asset.symbol),
@@ -377,8 +485,8 @@ async fn handle_transfer_frame(
         tx_hash,
         block_num,
         trace,
-        confidence_score: 75,
-        confidence_signals: vec!["net_outflow_verified".to_string()],
+        confidence_score: confidence.score,
+        confidence_signals: confidence.signals,
     };
 
     if storage.record_drain_incident(&incident).await.unwrap_or(false) {
@@ -455,6 +563,17 @@ async fn is_suspicious_recipient(http: &Client, chain: Chain, addr: &str) -> boo
 /// 2. If `tx.to != victim`, rejects verified public routers/aggregators (CoW Settlement, 1inch, Bundlers).
 /// 3. Rejects transactions containing AMM `Swap` / `Trade` events where `victim` also received ANY token transfer.
 /// 4. Requires EITHER `>= 25%` depletion of `victim`'s token balance OR `>= $10M` uncompensated drain.
+fn live_price_for_asset(asset: &WatchedAsset, prices: LiveAssetPrices) -> u64 {
+    match asset.symbol {
+        "WETH" => prices.eth_usd,
+        "wstETH" => prices.eth_usd.saturating_mul(117) / 100,
+        "WBTC" | "cbBTC" | "LBTC" => prices.btc_usd,
+        "OP" => prices.op_usd,
+        _ => asset.approx_usd_price,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify_true_exploit_outflow(
     http: &Client,
     chain: Chain,
@@ -462,8 +581,9 @@ async fn verify_true_exploit_outflow(
     victim: &str,
     drained_asset: &WatchedAsset,
     assets: &[WatchedAsset],
+    prices: LiveAssetPrices,
     min_drain_usd: u128,
-) -> Option<u128> {
+) -> Option<(u128, ExploitConfidence)> {
     if tx_hash.is_empty() {
         return None;
     }
@@ -516,6 +636,8 @@ async fn verify_true_exploit_outflow(
     let mut in_usd: u128 = 0;
     let mut has_swap_or_trade = false;
     let mut has_any_token_inflow_to_victim = false;
+    let mut has_flashloan = false;
+    let mut has_emergency_admin = false;
 
     for lg in logs {
         let Some(t_arr) = lg["topics"].as_array() else { continue };
@@ -524,6 +646,12 @@ async fn verify_true_exploit_outflow(
 
         if DEX_SWAP_AND_TRADE_TOPICS.contains(&t0_lc.as_str()) {
             has_swap_or_trade = true;
+        }
+        if FLASHLOAN_TOPICS.contains(&t0_lc.as_str()) {
+            has_flashloan = true;
+        }
+        if EMERGENCY_ADMIN_TOPICS.contains(&t0_lc.as_str()) {
+            has_emergency_admin = true;
         }
         if t_arr.len() < 3 || t0_lc != TOPIC_ERC20_TRANSFER {
             continue;
@@ -539,7 +667,7 @@ async fn verify_true_exploit_outflow(
         let Some(asset) = assets.iter().find(|a| a.address == tok) else { continue };
         let raw = parse_hex_u128(lg["data"].as_str().unwrap_or("0x0"));
         let scale = 10u128.saturating_pow(asset.decimals).max(1);
-        let usd = raw.saturating_mul(asset.approx_usd_price as u128) / scale;
+        let usd = raw.saturating_mul(live_price_for_asset(asset, prices) as u128) / scale;
         if f_addr == victim && t_addr != victim {
             out_usd = out_usd.saturating_add(usd);
         } else if t_addr == victim && f_addr != victim {
@@ -557,15 +685,41 @@ async fn verify_true_exploit_outflow(
         return None;
     }
 
-    // 3. Pool reserve depletion check: must drain >= 25% of victim's pre-tx balance (net_out * 3 >= remaining)
-    //    OR exceed $10M net uncompensated outflow via an unverified entrypoint.
+    // 3. Multi-signal ExploitConfidence calculation (0..100)
     let rem_scale = 10u128.saturating_pow(drained_asset.decimals).max(1);
-    let remaining_usd = remaining_raw.saturating_mul(drained_asset.approx_usd_price as u128) / rem_scale;
-    if net_out < 10_000_000 && net_out.saturating_mul(3) < remaining_usd {
+    let remaining_usd =
+        remaining_raw.saturating_mul(live_price_for_asset(drained_asset, prices) as u128) / rem_scale;
+    if net_out < 5_000_000 && net_out.saturating_mul(3) < remaining_usd {
         return None;
     }
 
-    Some(net_out)
+    let mut score: u8 = 25; // unverified / fresh recipient already confirmed
+    let mut signals = vec!["suspicious_fresh_or_unverified_recipient".to_string()];
+
+    if net_out >= 5_000_000 || net_out.saturating_mul(2) >= remaining_usd.saturating_mul(3) {
+        score = score.saturating_add(40);
+        signals.push("severe_reserve_depletion_ge_60pct".to_string());
+    } else {
+        score = score.saturating_add(30);
+        signals.push("reserve_depletion_ge_25pct".to_string());
+    }
+
+    if has_flashloan {
+        score = score.saturating_add(20);
+        signals.push("flashloan_event_in_tx".to_string());
+    }
+    if has_emergency_admin {
+        score = score.saturating_add(15);
+        signals.push("admin_pause_or_upgrade_event".to_string());
+    }
+
+    Some((
+        net_out,
+        ExploitConfidence {
+            score: score.min(100),
+            signals,
+        },
+    ))
 }
 
 fn word_to_addr(word: &str) -> Option<String> {

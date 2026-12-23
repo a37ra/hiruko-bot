@@ -5,6 +5,7 @@
 //! - Forward peel-chain, ERC-20 dispersion, mixer & cross-chain bridge exit tracking
 //! - Parallel 4-chain EOA reuse footprint (`Ethereum`, `Arbitrum`, `Base`, `Optimism`)
 
+use crate::hacks_intel::compute_timezone_and_opsec;
 use crate::labels::{is_terminal_attribution, lookup_entity};
 use anyhow::Result;
 use futures_util::future::join_all;
@@ -322,7 +323,34 @@ pub async fn trace_evm_address(
     }
     rep.cross_chain_presence = footprints;
 
+    // 6. 24h UTC operator timezone & OpSec leak fingerprinting
+    let activity_ts = collect_recent_tx_timestamps(http, bs_base, &eoa_anchor).await;
+    compute_timezone_and_opsec(&mut rep, &activity_ts);
+
     Ok(rep)
+}
+
+async fn collect_recent_tx_timestamps(http: &Client, bs_base: &str, addr: &str) -> Vec<u64> {
+    let url = format!("{bs_base}/addresses/{addr}/transactions?filter=from");
+    let Ok(resp) = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(list) = resp.json::<BsTxList>().await else {
+        return Vec::new();
+    };
+    list.items
+        .iter()
+        .take(40)
+        .filter_map(|it| {
+            let ts = parse_iso_ts(it.timestamp.as_deref());
+            (ts > 0).then_some(ts)
+        })
+        .collect()
 }
 
 async fn fetch_bs_address_info(http: &Client, bs_base: &str, addr: &str) -> BsAddressInfo {

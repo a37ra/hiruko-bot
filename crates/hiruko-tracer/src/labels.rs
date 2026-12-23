@@ -29,12 +29,18 @@ const KNOWN_EVM_ENTITIES: &[(&str, &str, EntityCategory)] = &[
     ("0x75e89d5979e4f6fba9f97c104c2f0afb3f1dcb88", "MEXC Hot Wallet", EntityCategory::Exchange),
     ("0x0d0707963952f2fba59dd06f2b425ace40b492fe", "Gate.io Hot Wallet", EntityCategory::Exchange),
     ("0xd6216fc19db775df9774a6e33526131da7d19a2c", "KuCoin Hot Wallet", EntityCategory::Exchange),
+    ("0xab5c66752a9e8167967685f1450532fb96d5d24f", "HTX Hot Wallet", EntityCategory::Exchange),
+    ("0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23", "Bitget Hot Wallet", EntityCategory::Exchange),
+    ("0x6262998ced04146fa42253a5c0af90ca02dfd2a3", "Crypto.com Hot Wallet", EntityCategory::Exchange),
     // --- No-KYC Instant Swaps (High-Frequency Exploiter Gas Funders & Exit Ramps) ---
     ("0x4e5b2e1dc63f6b91cb6cd759936495434c7e972f", "FixedFloat", EntityCategory::InstantSwap),
     ("0x077d360f11d220e4d5d831430c81c26c9be7c4a4", "ChangeNOW", EntityCategory::InstantSwap),
     ("0x5be9a4959308a0d0c7bc0870e319314d8d957dbb", "SideShift", EntityCategory::InstantSwap),
     ("0xd37bbe5744d730a1d98d8dc97c42f0ca46ad7146", "THORChain Router", EntityCategory::InstantSwap),
+    ("0xc145990e84155416144c532e31f89b840ca8c2ce", "THORChain Router v4", EntityCategory::InstantSwap),
     ("0xf5e10380213880111522dd0efd3dbb45b9f62bcc", "Chainflip Vault", EntityCategory::InstantSwap),
+    ("0x2f79d7b818a74667f7c9f239d12c71f95f97d0b2", "eXch Instant Swap", EntityCategory::InstantSwap),
+    ("0x8eb8a3b98659cce290402893d0123abb75e3ab28", "Avalanche/Cross Instant Pool", EntityCategory::InstantSwap),
     // --- Mixers & Privacy Pools ---
     ("0xd90e2f925da726b50c4ed8d0fb90ad053324f31b", "Tornado Cash Router", EntityCategory::MixerPrivacy),
     ("0x722122df12d4e14e13ac3b6895a86e84145b6967", "Tornado Cash Proxy", EntityCategory::MixerPrivacy),
@@ -56,6 +62,10 @@ const KNOWN_EVM_ENTITIES: &[(&str, &str, EntityCategory)] = &[
     ("0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae", "LI.FI Diamond Bridge", EntityCategory::Bridge),
     ("0x80c67432656d59144ceff962e8faf8926599bcf8", "Orbiter Maker", EntityCategory::Bridge),
     ("0xf70da97812cb96acdf810712aa562db8dfa3dbef", "Relay Depository", EntityCategory::Bridge),
+    ("0x5a58505a96d1dbf8df91cb21b54419fc36e93fde", "Symbiosis Portal", EntityCategory::Bridge),
+    ("0x5427fefa711eff984124bfbb1ab6fbf5e3da1820", "Celer cBridge", EntityCategory::Bridge),
+    ("0x2796317b0ff8538f253012862c06787adfb8ceb6", "Synapse Bridge", EntityCategory::Bridge),
+    ("0x3a23f943181408eac424116af7b7790c94cb97a5", "Socket Bungee Gateway", EntityCategory::Bridge),
     // --- Whitelisted High-Volume DeFi Routers (Suppress False Drain Alerts) ---
     ("0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad", "Uniswap UniversalRouter", EntityCategory::DefiRouter),
     ("0x66a9893cc07d91d95644aedd05d03f95e1dba8af", "Uniswap V4 UniversalRouter", EntityCategory::DefiRouter),
@@ -84,6 +94,8 @@ const KNOWN_SOLANA_ENTITIES: &[(&str, &str, EntityCategory)] = &[
     ("worm2ZoG2kUd4vFXhvjh93UUH596ayRfgQ2MgjNMTth", "Wormhole Core", EntityCategory::Bridge),
     ("BLZRi6frs4X4DNLw56V4EXai1b6QVESN1BhHBTYM9VcY", "Mayan Swift Bridge", EntityCategory::Bridge),
     ("src5qyZHqTqecJV4aY6Cb6zDZLMDzrDKKezs22MPHr4", "deBridge DLN Source", EntityCategory::Bridge),
+    ("dst5MGcFPoBeREFAA5E3tU5ij8m5uVYwkzkSAbsLbNo", "deBridge DLN Destination", EntityCategory::Bridge),
+    ("BrdgN2RPzEMWF96ZbnnJaUtQDQx7VRXYaHHbYCBvceWB", "Allbridge Core", EntityCategory::Bridge),
     ("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", "Jupiter Aggregator v6", EntityCategory::DefiRouter),
 ];
 

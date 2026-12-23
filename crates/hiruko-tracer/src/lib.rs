@@ -1,7 +1,8 @@
-//! Phase 3: Exploit Anomaly Detector & Forensic Fund-Flow / Gas-Funder Tracer.
+//! Phase 3: Exploit Anomaly Detector, Historical Hack Intelligence & Forensic Fund-Flow Tracer.
 
 pub mod drain_watcher;
 pub mod evm_tracer;
+pub mod hacks_intel;
 pub mod labels;
 pub mod solana_tracer;
 
@@ -11,11 +12,15 @@ use reqwest::Client;
 use std::time::Duration;
 
 pub use drain_watcher::{spawn_evm_drain_watcher, SharedScopeMap};
+pub use hacks_intel::{
+    format_latest_hacks_report, format_project_hack_history, now_unix_secs, sync_defillama_hacks,
+};
+pub use solana_tracer::spawn_solana_drain_watcher;
 
 pub fn build_tracer_http() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) HirukoTracer/0.3")
-        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) HirukoTracer/2.0")
+        .timeout(Duration::from_secs(14))
         .build()?)
 }
 
@@ -60,6 +65,19 @@ pub fn format_trace_dossier(rep: &ForensicTraceReport) -> String {
                 .map(|l| format!(" [{}]", l))
                 .unwrap_or_default()
         ));
+    }
+    if let Some(ref tz) = rep.estimated_operator_tz {
+        out.push_str(&format!("Operator Timezone Est.: {}\n", tz));
+    }
+    if let Some(spark) = hacks_intel::render_utc_sparkline(&rep.utc_hour_histogram) {
+        out.push_str(&format!("24h UTC Activity (00..23): [{}]\n", spark));
+    }
+
+    if !rep.opsec_leaks.is_empty() {
+        out.push_str("\nOpSec Mistakes / Identity Leaks:\n");
+        for leak in &rep.opsec_leaks {
+            out.push_str(&format!("  ! {}\n", leak));
+        }
     }
 
     if !rep.detected_patterns.is_empty() {
@@ -155,6 +173,9 @@ mod tests {
         assert_eq!(ff.label, "FixedFloat");
         assert_eq!(ff.category, EntityCategory::InstantSwap);
         assert!(labels::is_terminal_attribution(ff.category));
+
+        let exch = labels::lookup_entity("0x2f79d7b818a74667f7c9f239d12c71f95f97d0b2").unwrap();
+        assert_eq!(exch.label, "eXch Instant Swap");
 
         let tornado = labels::lookup_entity("0xd90e2f925da726b50c4ed8d0fb90ad053324f31b").unwrap();
         assert_eq!(tornado.category, EntityCategory::MixerPrivacy);
