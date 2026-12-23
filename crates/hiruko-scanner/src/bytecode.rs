@@ -9,13 +9,26 @@ pub struct BytecodeProfile {
     pub code_bytes: usize,
     pub exec_bytes: usize,
     pub eip1167_target: Option<String>,
+    pub eip7702_delegate: Option<String>,
     pub has_selfdestruct: bool,
     /// True only when a `DELEGATECALL` is NOT preceded by a hardcoded `PUSH20 <library_addr>` in the recent opcode window.
     pub has_dynamic_delegatecall: bool,
     /// True when at least one `PUSH20 <const_lib> ... DELEGATECALL` Solidity library call was seen.
     pub has_library_delegatecall: bool,
     pub has_callcode: bool,
+    pub has_external_call: bool,
+    pub has_create2: bool,
+    pub has_extcodecopy: bool,
+    /// True when `CALLVALUE (0x34)` is read as a value (excluding `34 80 15` non-payable compiler guards).
+    pub has_payable_msg_value_read: bool,
+    /// True when `ORIGIN (0x32)` and `CALLER (0x33)` are compared via `EQ (0x14)` (broken under EIP-7702).
+    pub has_origin_eq_caller: bool,
+    /// EIP-1153 transient storage opcodes (`0x5c` / `0x5d`).
+    pub has_tload: bool,
+    pub has_tstore: bool,
+    pub has_ecrecover_call: bool,
     pub selectors: BTreeSet<[u8; 4]>,
+    pub pushed_addresses: BTreeSet<[u8; 20]>,
 }
 
 /// Known initializer 4-byte selectors commonly used in OpenZeppelin / DeFi upgradeable contracts.
@@ -40,6 +53,8 @@ pub const CALLBACK_SELECTORS: &[([u8; 4], &str)] = &[
     ([0x92, 0x0f, 0x5c, 0x84], "executeOperation(address[],uint256[],uint256[],address,bytes)"),
     ([0x1b, 0x11, 0xd0, 0xff], "executeOperation(address,uint256,uint256,address,bytes)"),
     ([0xee, 0xa9, 0xfe, 0x26], "onMorphoFlashLoan"),
+    ([0x91, 0xdd, 0x73, 0x46], "unlockCallback(bytes)"),
+    ([0xf0, 0x4f, 0x27, 0x07], "receiveFlashLoan(address[],uint256[],uint256[],bytes)"),
 ];
 
 pub const SEL_PROXIABLE_UUID: [u8; 4] = [0x52, 0xd1, 0x90, 0x2d];
@@ -47,12 +62,35 @@ pub const SEL_LATEST_ANSWER: [u8; 4] = [0x50, 0xd2, 0x5b, 0xcd];
 pub const SEL_LATEST_ROUND_DATA: [u8; 4] = [0xfe, 0xaf, 0x96, 0x8c];
 pub const SEL_SKIM: [u8; 4] = [0xbc, 0x25, 0xcf, 0x77];
 
+// Spot-price & TWAP / Pull-Oracle 4-byte selectors (`ORA-001..007`)
+pub const SEL_UNIV3_SLOT0: [u8; 4] = [0x38, 0x50, 0xc7, 0xbd];
+pub const SEL_UNIV3_OBSERVE: [u8; 4] = [0x88, 0x3b, 0xdb, 0xfd];
+pub const SEL_UNIV2_GET_RESERVES: [u8; 4] = [0x09, 0x02, 0xf1, 0xac];
+pub const SEL_UNIV2_PRICE0_CUMULATIVE: [u8; 4] = [0x59, 0x09, 0xc0, 0xd5];
+pub const SEL_BALANCER_GET_POOL_TOKENS: [u8; 4] = [0xf9, 0x4d, 0x46, 0x68];
+pub const SEL_CURVE_GET_VIRTUAL_PRICE: [u8; 4] = [0xbb, 0x7b, 0x8b, 0x80];
+pub const SEL_BALANCER_GET_RATE: [u8; 4] = [0x67, 0x9a, 0xef, 0xce];
+pub const SEL_TWAP_CONSULT_V2: [u8; 4] = [0x3d, 0xda, 0xc9, 0x53];
+pub const SEL_TWAP_CONSULT_V3: [u8; 4] = [0xa2, 0xe6, 0x20, 0x45];
+pub const SEL_PYTH_GET_PRICE_UNSAFE: [u8; 4] = [0x9a, 0xa7, 0x92, 0x1f];
+pub const SEL_PYTH_GET_EMA_UNSAFE: [u8; 4] = [0x57, 0x61, 0xf8, 0x45];
+pub const SEL_PYTH_GET_PRICE_NO_OLDER: [u8; 4] = [0x31, 0xd9, 0x8b, 0x3f];
+pub const SEL_PYTH_GET_EMA_NO_OLDER: [u8; 4] = [0xbe, 0x99, 0xc5, 0x76];
+pub const SEL_MULTICALL_BYTES: [u8; 4] = [0xac, 0x96, 0x50, 0xd8];
+pub const SEL_MULTICALL_DEADLINE: [u8; 4] = [0x5a, 0xe4, 0x01, 0xdc];
+
 pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
     let mut profile = BytecodeProfile {
         code_bytes: raw.len(),
         ..Default::default()
     };
     if raw.is_empty() {
+        return profile;
+    }
+
+    if let Some(delegate) = parse_eip7702_delegation(raw) {
+        profile.exec_bytes = raw.len();
+        profile.eip7702_delegate = Some(delegate);
         return profile;
     }
 
@@ -69,15 +107,57 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
     // Track instruction index of most recent constant `PUSH20 <non-mask-address>` to distinguish linked library calls
     let mut op_index: usize = 0;
     let mut last_const_push20_op: Option<usize> = None;
+    let mut last_origin_op: Option<usize> = None;
+    let mut last_caller_op: Option<usize> = None;
+    let mut last_push1_one_op: Option<usize> = None;
 
     let mut i = 0usize;
     while i < exec_slice.len() {
         let op = exec_slice[i];
         match op {
+            0x32 => {
+                last_origin_op = Some(op_index);
+                i += 1;
+            }
+            0x33 => {
+                last_caller_op = Some(op_index);
+                i += 1;
+            }
+            0x14 => {
+                if let (Some(o_idx), Some(c_idx)) = (last_origin_op, last_caller_op) {
+                    if op_index.saturating_sub(o_idx) <= 6 && op_index.saturating_sub(c_idx) <= 6 {
+                        profile.has_origin_eq_caller = true;
+                    }
+                }
+                i += 1;
+            }
+            0x34 => {
+                // Solidity's non-payable check compiles to `34 80 15` (`CALLVALUE DUP1 ISZERO`).
+                let is_nonpayable_guard =
+                    i + 2 < exec_slice.len() && exec_slice[i + 1] == 0x80 && exec_slice[i + 2] == 0x15;
+                if !is_nonpayable_guard {
+                    profile.has_payable_msg_value_read = true;
+                }
+                i += 1;
+            }
+            0x3c => {
+                profile.has_extcodecopy = true;
+                i += 1;
+            }
+            0x5c => {
+                profile.has_tload = true;
+                i += 1;
+            }
+            0x5d => {
+                profile.has_tstore = true;
+                i += 1;
+            }
             // PUSH1 (0x60) .. PUSH32 (0x7f)
             0x60..=0x7f => {
                 let push_len = (op - 0x5f) as usize;
-                if op == 0x63 && i + 4 < exec_slice.len() {
+                if op == 0x60 && i + 1 < exec_slice.len() && exec_slice[i + 1] == 0x01 {
+                    last_push1_one_op = Some(op_index);
+                } else if op == 0x63 && i + 4 < exec_slice.len() {
                     let mut sel = [0u8; 4];
                     sel.copy_from_slice(&exec_slice[i + 1..i + 5]);
                     if sel != [0x00, 0x00, 0x00, 0x00] && sel != [0xff, 0xff, 0xff, 0xff] {
@@ -89,9 +169,34 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
                     let is_zero = addr_bytes.iter().all(|&b| b == 0x00);
                     if !is_bitmask && !is_zero {
                         last_const_push20_op = Some(op_index);
+                        let mut arr = [0u8; 20];
+                        arr.copy_from_slice(addr_bytes);
+                        profile.pushed_addresses.insert(arr);
+                        if arr[..19].iter().all(|&b| b == 0) && arr[19] == 0x01 {
+                            last_push1_one_op = Some(op_index);
+                        }
                     }
                 }
                 i += 1 + push_len;
+            }
+            0xf1 => {
+                profile.has_external_call = true;
+                if last_push1_one_op
+                    .map(|p| op_index.saturating_sub(p) <= 10)
+                    .unwrap_or(false)
+                {
+                    profile.has_ecrecover_call = true;
+                }
+                i += 1;
+            }
+            0xfa => {
+                if last_push1_one_op
+                    .map(|p| op_index.saturating_sub(p) <= 10)
+                    .unwrap_or(false)
+                {
+                    profile.has_ecrecover_call = true;
+                }
+                i += 1;
             }
             0xf2 => {
                 profile.has_callcode = true;
@@ -108,6 +213,10 @@ pub fn analyze_bytecode(raw: &[u8]) -> BytecodeProfile {
                 } else {
                     profile.has_dynamic_delegatecall = true;
                 }
+                i += 1;
+            }
+            0xf5 => {
+                profile.has_create2 = true;
                 i += 1;
             }
             0xff => {
@@ -191,6 +300,14 @@ pub fn strip_non_executable_tail(raw: &[u8]) -> &[u8] {
         }
     }
     raw
+}
+
+/// Detects EIP-7702 EOA delegation designator (`0xef0100 || <20-byte target>`).
+pub fn parse_eip7702_delegation(raw: &[u8]) -> Option<String> {
+    if raw.len() == 23 && raw[0] == 0xef && raw[1] == 0x01 && raw[2] == 0x00 {
+        return Some(format!("0x{}", hex::encode(&raw[3..23])));
+    }
+    None
 }
 
 /// Detects canonical EIP-1167 minimal proxy clone (`363d3d373d3d3d363d73<20B>5af43d82803e903d91602b57fd5bf3`).

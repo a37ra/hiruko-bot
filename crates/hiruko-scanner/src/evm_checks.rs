@@ -3,6 +3,10 @@
 use crate::bytecode::{
     analyze_bytecode, BytecodeProfile, SEL_LATEST_ANSWER, SEL_LATEST_ROUND_DATA, SEL_SKIM,
 };
+use crate::oracle_vault_checks::{
+    check_chainlink_min_max_clamp, check_lending_accrual_health, run_oracle_edge_checks,
+    run_vault_edge_checks,
+};
 use crate::rpc::{
     decode_abi_address, decode_abi_address_allow_zero, decode_abi_bool, decode_abi_string,
     decode_hex_bytes, decode_latest_round_data, decode_reserves, decode_u128_saturating,
@@ -271,12 +275,14 @@ pub async fn scan_evm_contract(http: &Client, c: &ScopedContract) -> Result<Vec<
     }
 
     // Check 7: AMM / Liquidity Pool Reserve Deficit & Skimmable Surplus
+    let mut is_amm_pool_self = false;
     if let (Some(token0), Some(token1), Some((res0, res1, last_ts))) = (
         r1[9].as_deref().and_then(decode_abi_address),
         r1[10].as_deref().and_then(decode_abi_address),
         r1[11].as_deref().and_then(decode_reserves),
     ) {
         if token0 != token1 && last_ts > 1_500_000_000 {
+            is_amm_pool_self = true;
             let has_skim = logic_profile.selectors.contains(&SEL_SKIM)
                 || self_profile.selectors.contains(&SEL_SKIM);
             check_amm_reserves(
@@ -293,6 +299,19 @@ pub async fn scan_evm_contract(http: &Client, c: &ScopedContract) -> Result<Vec<
             .await;
         }
     }
+
+    // Edge-Case Oracle Suite (`ORA-001` .. `ORA-007`) & Lending Accrual Health (`VLT-004`)
+    run_oracle_edge_checks(
+        http,
+        &rpc_url,
+        c,
+        logic_addr,
+        logic_profile,
+        is_amm_pool_self,
+        &mut findings,
+    )
+    .await;
+    check_lending_accrual_health(http, &rpc_url, c, logic_profile, &mut findings).await;
 
     // Check 8: Live Chainlink / Aggregator Feed Health (direct or referenced via oracle/priceFeed/aggregator)
     if let Some(rd) = r1[12].as_deref().and_then(decode_latest_round_data) {
@@ -749,6 +768,21 @@ async fn check_erc4626_vault(
             ));
         }
     }
+
+    // Edge-Case ERC-4626 Rounding Loop, Direct Donation Coupling & Pause Invariant (`VLT-001`, `VLT-003`, `VLT-005`)
+    run_vault_edge_checks(
+        http,
+        rpc_url,
+        c,
+        asset_addr,
+        asset_dec,
+        total_assets,
+        total_supply,
+        vault_raw_bal,
+        max_deposit,
+        findings,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -921,6 +955,9 @@ async fn evaluate_round_data(
         ));
         return;
     }
+
+    // ORA-002: Check minAnswer / maxAnswer circuit-breaker clamp on live aggregator
+    check_chainlink_min_max_clamp(http, rpc_url, c, oracle_addr, &feed_desc, rd, findings).await;
 
     let age_secs = now.saturating_sub(rd.updated_at);
     if age_secs > 90_000 {
