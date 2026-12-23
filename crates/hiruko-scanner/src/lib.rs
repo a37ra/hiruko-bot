@@ -2,6 +2,7 @@
 
 pub mod bytecode;
 pub mod evm_checks;
+pub mod evm_edge_checks;
 pub mod oracle_vault_checks;
 pub mod rpc;
 pub mod solana_checks;

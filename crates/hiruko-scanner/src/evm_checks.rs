@@ -3,6 +3,7 @@
 use crate::bytecode::{
     analyze_bytecode, BytecodeProfile, SEL_LATEST_ANSWER, SEL_LATEST_ROUND_DATA, SEL_SKIM,
 };
+use crate::evm_edge_checks::run_evm_and_hiruko_edge_checks;
 use crate::oracle_vault_checks::{
     check_chainlink_min_max_clamp, check_lending_accrual_health, run_oracle_edge_checks,
     run_vault_edge_checks,
@@ -249,6 +250,22 @@ pub async fn scan_evm_contract(http: &Client, c: &ScopedContract) -> Result<Vec<
         )
         .await;
     }
+
+    // Modern EVM Bytecode, EIP-7702, EIP-1153 & Hiruko Signature Suite (`EVM-001..010`, `HRK-001..003`)
+    run_evm_and_hiruko_edge_checks(
+        http,
+        &rpc_url,
+        c,
+        &self_profile,
+        logic_addr,
+        logic_profile,
+        effective_impl.as_deref(),
+        eip1967_admin.as_deref(),
+        eth_wei,
+        permissive_fallback,
+        &mut findings,
+    )
+    .await;
 
     if permissive_fallback {
         return Ok(findings);

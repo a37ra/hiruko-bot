@@ -8,6 +8,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub enum RpcCall {
     EthCall { to: String, data: String },
+    EthCallFrom { from: String, to: String, data: String },
     GetStorageAt { addr: String, slot: String },
     GetCode { addr: String },
     GetBalance { addr: String },
@@ -27,6 +28,12 @@ pub async fn execute_batch(http: &Client, rpc_url: &str, calls: &[RpcCall]) -> R
                 "id": idx,
                 "method": "eth_call",
                 "params": [{ "to": to, "data": data }, "latest"]
+            }),
+            RpcCall::EthCallFrom { from, to, data } => json!({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "eth_call",
+                "params": [{ "from": from, "to": to, "data": data }, "latest"]
             }),
             RpcCall::GetStorageAt { addr, slot } => json!({
                 "jsonrpc": "2.0",
