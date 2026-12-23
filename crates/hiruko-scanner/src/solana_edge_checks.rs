@@ -427,9 +427,9 @@ pub fn analyze_anchor_idl(
         }
 
         // SOL-004: Privileged admin/oracle/fee setter with ZERO signer accounts
-        let is_priv = PRIV_PREFIXES.iter().any(|p| norm_name.starts_with(p))
-            || norm_name == "initialize"
-            || norm_name == "initialize_config";
+        // One-shot `initialize*` instructions are excluded on purpose: they are guarded by the
+        // account already being initialized, so a missing signer there is a very weak signal.
+        let is_priv = PRIV_PREFIXES.iter().any(|p| norm_name.starts_with(p));
         let signer_count = flat.iter().filter(|a| a.is_signer).count();
         if is_priv && signer_count == 0 {
             unguarded_priv_ixs.push(raw_name.to_string());
@@ -1308,6 +1308,23 @@ mod tests {
         assert_eq!(alt_rep.deactivation_slot, u64::MAX);
         assert!(alt_rep.authority.is_some());
         assert_eq!(alt_rep.entry_count, 2);
+    }
+
+    #[test]
+    fn ignores_one_shot_initialize_without_signer() {
+        let idl = json!({
+            "instructions": [{
+                "name": "initialize",
+                "accounts": [
+                    { "name": "state", "isMut": true, "isSigner": false },
+                    { "name": "systemProgram", "isMut": false, "isSigner": false }
+                ],
+                "args": []
+            }]
+        });
+        let c = dummy_sol_contract();
+        let out = analyze_anchor_idl(&c, "Prog1111", "Idl1111", "Auth1111", &idl);
+        assert!(out.iter().all(|f| f.check_code != "SOL-004"));
     }
 
     #[test]
