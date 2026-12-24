@@ -17,14 +17,35 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-fn blockscout_base(chain: Chain) -> Option<&'static str> {
+fn blockscout_base(chain: Chain) -> Option<String> {
+    if let (Some(cid), Ok(key)) = (chain.evm_chain_id(), std::env::var("BLOCKSCOUT_API_KEY")) {
+        let k = key.trim();
+        // Blockscout Universal Pro API supports ETH (1), ARB (42161), OP (10) on the free tier;
+        // Base (8453) requires a paid tier (HTTP 402), so keep public Base URL unless key works.
+        if !k.is_empty() && cid != 8453 {
+            return Some(format!("https://api.blockscout.com/{cid}/api/v2"));
+        }
+    }
     match chain {
-        Chain::Ethereum => Some("https://eth.blockscout.com/api/v2"),
-        Chain::Arbitrum => Some("https://arbitrum.blockscout.com/api/v2"),
-        Chain::Base => Some("https://base.blockscout.com/api/v2"),
-        Chain::Optimism => Some("https://explorer.optimism.io/api/v2"),
+        Chain::Ethereum => Some("https://eth.blockscout.com/api/v2".to_string()),
+        Chain::Arbitrum => Some("https://arbitrum.blockscout.com/api/v2".to_string()),
+        Chain::Base => Some("https://base.blockscout.com/api/v2".to_string()),
+        Chain::Optimism => Some("https://explorer.optimism.io/api/v2".to_string()),
         Chain::Solana => None,
     }
+}
+
+fn with_blockscout_key(url: String) -> String {
+    if url.starts_with("https://api.blockscout.com/") {
+        if let Ok(key) = std::env::var("BLOCKSCOUT_API_KEY") {
+            let k = key.trim();
+            if !k.is_empty() {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                return format!("{url}{sep}apikey={k}");
+            }
+        }
+    }
+    url
 }
 
 fn etherscan_compat_base(chain: Chain) -> Option<(String, String)> {
@@ -214,9 +235,10 @@ pub async fn trace_evm_address(
         rep.subject_label = Some(tag.label.to_string());
     }
 
-    let Some(bs_base) = blockscout_base(chain) else {
+    let Some(bs_base_owned) = blockscout_base(chain) else {
         return Ok(rep);
     };
+    let bs_base = bs_base_owned.as_str();
 
     // 1. Inspect target metadata (contract creator, ENS, verification status)
     let (info, bs_http_err) = fetch_bs_address_info(http, bs_base, &subject).await;
@@ -460,17 +482,21 @@ pub async fn trace_evm_address(
     normalize_edge_labels(&mut rep);
 
     // 7. 24h UTC operator timezone & OpSec leak fingerprinting (strictly outgoing txs merged across all active chains)
-    let mut ts_futs = Vec::new();
+    let mut ts_bases: Vec<(String, Chain)> = Vec::new();
     for fp in &rep.cross_chain_presence {
         if fp.tx_count > 0 {
             if let Some(b) = blockscout_base(fp.chain) {
-                ts_futs.push(collect_recent_tx_timestamps(http, b, fp.chain, &eoa_anchor));
+                ts_bases.push((b, fp.chain));
             }
         }
     }
-    if ts_futs.is_empty() {
-        ts_futs.push(collect_recent_tx_timestamps(http, bs_base, chain, &eoa_anchor));
+    if ts_bases.is_empty() {
+        ts_bases.push((bs_base.to_string(), chain));
     }
+    let ts_futs: Vec<_> = ts_bases
+        .iter()
+        .map(|(b, ch)| collect_recent_tx_timestamps(http, b.as_str(), *ch, &eoa_anchor))
+        .collect();
     let activity_ts: Vec<u64> = join_all(ts_futs).await.into_iter().flatten().collect();
     compute_timezone_and_opsec(&mut rep, &activity_ts);
 
@@ -541,7 +567,7 @@ async fn collect_recent_tx_timestamps(
     chain: Chain,
     addr: &str,
 ) -> Vec<u64> {
-    let url = format!("{bs_base}/addresses/{addr}/transactions?filter=from");
+    let url = with_blockscout_key(format!("{bs_base}/addresses/{addr}/transactions?filter=from"));
     if let Ok(resp) = http
         .get(&url)
         .timeout(std::time::Duration::from_secs(6))
@@ -604,7 +630,7 @@ async fn fetch_bs_address_info(
     bs_base: &str,
     addr: &str,
 ) -> (BsAddressInfo, Option<u16>) {
-    let url = format!("{bs_base}/addresses/{addr}");
+    let url = with_blockscout_key(format!("{bs_base}/addresses/{addr}"));
     let Ok(resp) = http
         .get(&url)
         .timeout(std::time::Duration::from_secs(7))
@@ -635,7 +661,7 @@ async fn find_earliest_eth_funding(
 
     // 1. Check direct external incoming ETH transactions (`filter=to`)
     let mut best_ext: Option<TraceEdge> = None;
-    let ext_url = format!("{bs_base}/addresses/{addr}/transactions?filter=to");
+    let ext_url = with_blockscout_key(format!("{bs_base}/addresses/{addr}/transactions?filter=to"));
     if let Ok(resp) = http
         .get(&ext_url)
         .timeout(std::time::Duration::from_secs(7))
@@ -680,7 +706,7 @@ async fn find_earliest_eth_funding(
 
     // 2. Check internal incoming ETH transactions (captures Tornado / Railgun / Bridge relayer payouts!)
     let mut best_int: Option<TraceEdge> = None;
-    let int_url = format!("{bs_base}/addresses/{addr}/internal-transactions?filter=to");
+    let int_url = with_blockscout_key(format!("{bs_base}/addresses/{addr}/internal-transactions?filter=to"));
     if let Ok(resp) = http
         .get(&int_url)
         .timeout(std::time::Duration::from_secs(7))
@@ -901,7 +927,7 @@ async fn find_sibling_recipients(
     funder: &str,
     exclude_child: &str,
 ) -> Vec<String> {
-    let url = format!("{bs_base}/addresses/{funder}/transactions?filter=from");
+    let url = with_blockscout_key(format!("{bs_base}/addresses/{funder}/transactions?filter=from"));
     let Ok(resp) = http
         .get(&url)
         .timeout(std::time::Duration::from_secs(6))
@@ -961,7 +987,7 @@ async fn collect_forward_outflows(
     let mut total_wei_out: u128 = 0;
 
     // 1. Outgoing native ETH transfers
-    let tx_url = format!("{bs_base}/addresses/{addr}/transactions?filter=from");
+    let tx_url = with_blockscout_key(format!("{bs_base}/addresses/{addr}/transactions?filter=from"));
     if let Ok(resp) = http
         .get(&tx_url)
         .timeout(std::time::Duration::from_secs(7))
@@ -1019,7 +1045,7 @@ async fn collect_forward_outflows(
     }
 
     // 2. Outgoing ERC-20 token transfers
-    let tok_url = format!("{bs_base}/addresses/{addr}/token-transfers?type=ERC-20&filter=from");
+    let tok_url = with_blockscout_key(format!("{bs_base}/addresses/{addr}/token-transfers?type=ERC-20&filter=from"));
     if let Ok(resp) = http
         .get(&tok_url)
         .timeout(std::time::Duration::from_secs(7))
