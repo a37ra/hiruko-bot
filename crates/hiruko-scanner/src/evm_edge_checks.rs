@@ -17,6 +17,13 @@ const DEAD_CALLER: &str = "0x000000000000000000000000000000000000dead";
 const CANONICAL_EIP1967_SLOT_HEX: &str =
     "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
+/// Known legitimate EIP-7702 smart-wallet delegators (suppresses false phishing alerts on admin EOAs).
+const KNOWN_EIP7702_WALLET_DELEGATORS: &[&str] = &[
+    "0x63c0c19a282a1b52b07dd5a65b58948a07dae32b", // MetaMask EIP-7702 Delegator
+    "0x000000009b1d0af20d8c6d0a44e162d11f9b8f00", // Uniswap / Standard 7702 Wallet
+    "0x4cd241e8d1510e30b2076397afc7508ae59c66c9", // OKX / Standard 7702 Wallet
+];
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_evm_and_hiruko_edge_checks(
     http: &Client,
@@ -94,7 +101,7 @@ pub fn run_static_opcode_edge_checks(
         findings.push(make_edge_finding(
             c,
             logic_addr,
-            FindingSeverity::High,
+            FindingSeverity::Medium,
             "EVM-001_PAYABLE_MULTICALL_MSG_VALUE_REUSE",
             format!(
                 "Contract {} combines multicall(), DELEGATECALL, and payable msg.value reads",
@@ -325,7 +332,7 @@ async fn check_live_impl_takeover_and_uups(
                 findings.push(make_edge_finding(
                     c,
                     impl_addr,
-                    FindingSeverity::High,
+                    FindingSeverity::Medium,
                     "EVM-005_UUPS_NONSTANDARD_PROXIABLE_UUID",
                     format!(
                         "UUPS implementation {} returns non-EIP1967 proxiableUUID()",
@@ -638,27 +645,32 @@ async fn check_admin_safe_hygiene_and_sweep(
         || prof.selectors.contains(&[0x8f, 0xd3, 0xab, 0x80]); // migrate
 
     if let Some(ref del) = adm_prof.eip7702_delegate {
-        findings.push(make_edge_finding(
-            c,
-            &admin_addr,
-            FindingSeverity::High,
-            "EVM-009_ADMIN_EOA_EIP7702_DELEGATED",
-            format!(
-                "Owner/admin {} of {} has active EIP-7702 delegation to {}",
-                short_addr(&admin_addr),
-                short_addr(&c.address),
-                short_addr(del)
-            ),
-            format!(
-                "Privileged admin EOA {} controlling {} has an active EIP-7702 code delegation to {}. Confirm this delegation was not planted via phishing signature.",
-                admin_addr, c.address, del
-            ),
-            json!({
-                "detector": "EVM-009",
-                "admin": admin_addr,
-                "eip7702_delegate": del,
-            }),
-        ));
+        let is_known_wallet = KNOWN_EIP7702_WALLET_DELEGATORS
+            .iter()
+            .any(|&w| w.eq_ignore_ascii_case(del));
+        if !is_known_wallet {
+            findings.push(make_edge_finding(
+                c,
+                &admin_addr,
+                FindingSeverity::High,
+                "EVM-009_ADMIN_EOA_EIP7702_DELEGATED",
+                format!(
+                    "Owner/admin {} of {} has active EIP-7702 delegation to {}",
+                    short_addr(&admin_addr),
+                    short_addr(&c.address),
+                    short_addr(del)
+                ),
+                format!(
+                    "Privileged admin EOA {} controlling {} has an active EIP-7702 code delegation to {}. Confirm this delegation was not planted via phishing signature.",
+                    admin_addr, c.address, del
+                ),
+                json!({
+                    "detector": "EVM-009",
+                    "admin": admin_addr,
+                    "eip7702_delegate": del,
+                }),
+            ));
+        }
     } else if safe_threshold == Some(1) && c.max_bounty_usd >= 100_000 {
         findings.push(make_edge_finding(
             c,

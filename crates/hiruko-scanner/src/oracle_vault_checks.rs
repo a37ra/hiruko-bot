@@ -75,7 +75,7 @@ pub async fn run_oracle_edge_checks(
             findings.push(make_ora_vlt_finding(
                 c,
                 logic_addr,
-                FindingSeverity::High,
+                FindingSeverity::Medium,
                 "ORA-001_DEX_SPOT_PRICE_TRAP",
                 format!(
                     "Contract {} reads instant DEX spot state ({}) without TWAP",
@@ -139,7 +139,7 @@ pub async fn run_oracle_edge_checks(
         findings.push(make_ora_vlt_finding(
             c,
             logic_addr,
-            FindingSeverity::High,
+            FindingSeverity::Medium,
             "ORA-004_READONLY_REENTRANCY_ORACLE",
             format!(
                 "Contract {} consumes {} alongside external CALLs (read-only reentrancy vector)",
@@ -461,12 +461,28 @@ pub async fn run_vault_edge_checks(
     let one_unit = 10u128.saturating_pow((asset_dec as u32).min(24));
     let test_amt = (one_unit / 100).max(1_001);
 
+    // Pin a single block tag so multi-step previewDeposit/Redeem/Mint/Withdraw probes never
+    // suffer cross-block interest accrual false positives on yield/lending vaults.
+    let pinned_block = execute_batch(http, rpc_url, &[RpcCall::BlockNumber])
+        .await
+        .ok()
+        .and_then(|r| r.into_iter().next().flatten())
+        .filter(|b| b.starts_with("0x"));
+
     // Round: simulate Deposit->Redeem & Mint->Withdraw rounding + check `paused()`, `maxMint`, `maxWithdraw`
-    let calls = vec![
-        RpcCall::EthCall {
+    let deposit_call = match pinned_block {
+        Some(ref blk) => RpcCall::EthCallAtBlock {
             to: c.address.clone(),
             data: encode_call_u128("0xef8b30f7", test_amt), // previewDeposit(test_amt)
+            block_tag: blk.clone(),
         },
+        None => RpcCall::EthCall {
+            to: c.address.clone(),
+            data: encode_call_u128("0xef8b30f7", test_amt),
+        },
+    };
+    let calls = vec![
+        deposit_call,
         RpcCall::EthCall {
             to: c.address.clone(),
             data: "0x5c975abb".to_string(), // paused()
@@ -484,79 +500,88 @@ pub async fn run_vault_edge_checks(
         return;
     };
 
-    // VLT-001: ERC-4626 Rounding Profit Loop (`previewRedeem(previewDeposit(x)) > x` or `previewWithdraw(previewMint(s)) < s_cost`)
-    if total_supply > 0 && total_assets > 0 && max_deposit > 0 {
-        if let Some(minted_shares) = r1[0].as_deref().and_then(decode_u128_saturating) {
-            if minted_shares > 0 && minted_shares < u128::MAX / 2 {
-                let round2 = vec![
-                    RpcCall::EthCall {
-                        to: c.address.clone(),
-                        data: encode_call_u128("0x4cdad506", minted_shares), // previewRedeem(minted_shares)
-                    },
-                    RpcCall::EthCall {
-                        to: c.address.clone(),
-                        data: encode_call_u128("0xb3d7f6b9", minted_shares), // previewMint(minted_shares)
-                    },
-                ];
-                if let Ok(r2) = execute_batch(http, rpc_url, &round2).await {
-                    if let Some(redeemed_assets) = r2[0].as_deref().and_then(decode_u128_saturating) {
-                        if redeemed_assets > test_amt {
-                            findings.push(make_ora_vlt_finding(
-                                c,
-                                &c.address,
-                                FindingSeverity::Critical,
-                                "VLT-001_ERC4626_ROUNDING_PROFIT_LOOP",
-                                format!(
-                                    "ERC-4626 vault {} leaks positive rounding profit (deposit {} -> redeem {})",
-                                    short_addr(&c.address),
-                                    test_amt,
-                                    redeemed_assets
-                                ),
-                                format!(
-                                    "Live eth_call on ERC-4626 vault {} returned previewDeposit({}) = {} shares and previewRedeem({}) = {} assets (> input {}), violating EIP-4626 rounding direction in favor of the user.",
-                                    c.address, test_amt, minted_shares, minted_shares, redeemed_assets, test_amt
-                                ),
-                                json!({
-                                    "detector": "VLT-001",
-                                    "input_assets": test_amt.to_string(),
-                                    "minted_shares": minted_shares.to_string(),
-                                    "redeemed_assets": redeemed_assets.to_string(),
-                                }),
-                            ));
+    // VLT-001: ERC-4626 Rounding Profit Loop (strictly evaluated on the SAME pinned block!)
+    if let Some(ref blk) = pinned_block {
+        if total_supply > 0 && total_assets > 0 && max_deposit > 0 {
+            if let Some(minted_shares) = r1[0].as_deref().and_then(decode_u128_saturating) {
+                if minted_shares > 0 && minted_shares < u128::MAX / 2 {
+                    let round2 = vec![
+                        RpcCall::EthCallAtBlock {
+                            to: c.address.clone(),
+                            data: encode_call_u128("0x4cdad506", minted_shares), // previewRedeem(minted_shares)
+                            block_tag: blk.clone(),
+                        },
+                        RpcCall::EthCallAtBlock {
+                            to: c.address.clone(),
+                            data: encode_call_u128("0xb3d7f6b9", minted_shares), // previewMint(minted_shares)
+                            block_tag: blk.clone(),
+                        },
+                    ];
+                    if let Ok(r2) = execute_batch(http, rpc_url, &round2).await {
+                        if let Some(redeemed_assets) = r2[0].as_deref().and_then(decode_u128_saturating) {
+                            if redeemed_assets > test_amt {
+                                findings.push(make_ora_vlt_finding(
+                                    c,
+                                    &c.address,
+                                    FindingSeverity::Critical,
+                                    "VLT-001_ERC4626_ROUNDING_PROFIT_LOOP",
+                                    format!(
+                                        "ERC-4626 vault {} leaks positive rounding profit (deposit {} -> redeem {} @ {})",
+                                        short_addr(&c.address),
+                                        test_amt,
+                                        redeemed_assets,
+                                        blk
+                                    ),
+                                    format!(
+                                        "Same-block ({}) eth_call on ERC-4626 vault {} returned previewDeposit({}) = {} shares and previewRedeem({}) = {} assets (> input {}), violating EIP-4626 rounding direction in favor of the user.",
+                                        blk, c.address, test_amt, minted_shares, minted_shares, redeemed_assets, test_amt
+                                    ),
+                                    json!({
+                                        "detector": "VLT-001",
+                                        "block": blk,
+                                        "input_assets": test_amt.to_string(),
+                                        "minted_shares": minted_shares.to_string(),
+                                        "redeemed_assets": redeemed_assets.to_string(),
+                                    }),
+                                ));
+                            }
                         }
-                    }
-                    if let Some(mint_cost) = r2[1].as_deref().and_then(decode_u128_saturating) {
-                        if mint_cost > 0 && mint_cost < u128::MAX / 2 {
-                            let w_call = vec![RpcCall::EthCall {
-                                to: c.address.clone(),
-                                data: encode_call_u128("0x0a28a477", mint_cost), // previewWithdraw(mint_cost)
-                            }];
-                            if let Ok(rw) = execute_batch(http, rpc_url, &w_call).await {
-                                if let Some(burned_shares) =
-                                    rw[0].as_deref().and_then(decode_u128_saturating)
-                                {
-                                    if burned_shares > 0 && burned_shares < minted_shares {
-                                        findings.push(make_ora_vlt_finding(
-                                            c,
-                                            &c.address,
-                                            FindingSeverity::Critical,
-                                            "VLT-001_ERC4626_MINT_WITHDRAW_ROUNDING_DRAIN",
-                                            format!(
-                                                "ERC-4626 vault {} mint/withdraw rounding retains {} free shares",
-                                                short_addr(&c.address),
-                                                minted_shares - burned_shares
-                                            ),
-                                            format!(
-                                                "Vault {} previewMint({}) costs {} assets, while previewWithdraw({}) burns only {} shares (< {}), leaving unbacked shares per cycle.",
-                                                c.address, minted_shares, mint_cost, mint_cost, burned_shares, minted_shares
-                                            ),
-                                            json!({
-                                                "detector": "VLT-001",
-                                                "target_shares": minted_shares.to_string(),
-                                                "mint_cost": mint_cost.to_string(),
-                                                "burned_shares": burned_shares.to_string(),
-                                            }),
-                                        ));
+                        if let Some(mint_cost) = r2[1].as_deref().and_then(decode_u128_saturating) {
+                            if mint_cost > 0 && mint_cost < u128::MAX / 2 {
+                                let w_call = vec![RpcCall::EthCallAtBlock {
+                                    to: c.address.clone(),
+                                    data: encode_call_u128("0x0a28a477", mint_cost), // previewWithdraw(mint_cost)
+                                    block_tag: blk.clone(),
+                                }];
+                                if let Ok(rw) = execute_batch(http, rpc_url, &w_call).await {
+                                    if let Some(burned_shares) =
+                                        rw[0].as_deref().and_then(decode_u128_saturating)
+                                    {
+                                        if burned_shares > 0 && burned_shares < minted_shares {
+                                            findings.push(make_ora_vlt_finding(
+                                                c,
+                                                &c.address,
+                                                FindingSeverity::Critical,
+                                                "VLT-001_ERC4626_MINT_WITHDRAW_ROUNDING_DRAIN",
+                                                format!(
+                                                    "ERC-4626 vault {} mint/withdraw rounding retains {} free shares @ {}",
+                                                    short_addr(&c.address),
+                                                    minted_shares - burned_shares,
+                                                    blk
+                                                ),
+                                                format!(
+                                                    "Same-block ({}) vault {} previewMint({}) costs {} assets, while previewWithdraw({}) burns only {} shares (< {}), leaving unbacked shares per cycle.",
+                                                    blk, c.address, minted_shares, mint_cost, mint_cost, burned_shares, minted_shares
+                                                ),
+                                                json!({
+                                                    "detector": "VLT-001",
+                                                    "block": blk,
+                                                    "target_shares": minted_shares.to_string(),
+                                                    "mint_cost": mint_cost.to_string(),
+                                                    "burned_shares": burned_shares.to_string(),
+                                                }),
+                                            ));
+                                        }
                                     }
                                 }
                             }
