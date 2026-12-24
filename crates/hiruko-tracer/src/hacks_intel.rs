@@ -540,8 +540,8 @@ pub fn compute_timezone_and_opsec(rep: &mut ForensicTraceReport, extra_timestamp
 
     rep.utc_hour_histogram = bins.clone();
 
-    // Estimate timezone when at least 6 outgoing timestamped txs exist and activity isn't uniform 24/7 bot traffic
-    if total_samples >= 6 {
+    // Estimate timezone only for EOAs (not smart contracts) when at least 6 outgoing timestamped txs exist
+    if !rep.is_contract && total_samples >= 6 {
         let mut best_sleep_start = 0usize;
         let mut min_sleep_txs = u32::MAX;
         for start in 0..24usize {
@@ -638,13 +638,15 @@ pub fn compute_timezone_and_opsec(rep: &mut ForensicTraceReport, extra_timestamp
             ),
         );
     }
+    let is_any_contract = rep.is_contract
+        || rep.cross_chain_presence.iter().any(|fp| fp.is_contract);
     let active_chains: Vec<&str> = rep
         .cross_chain_presence
         .iter()
         .filter(|fp| fp.tx_count > 0 || fp.is_contract)
         .map(|fp| fp.chain.short_label())
         .collect();
-    if active_chains.len() >= 2 {
+    if !is_any_contract && active_chains.len() >= 2 {
         push_leak(
             &mut leaks,
             format!(
@@ -811,5 +813,34 @@ mod tests {
         assert!(rep.opsec_leaks.iter().any(|l| l.contains("ENS_NAME_ATTACHED")));
         assert!(rep.opsec_leaks.iter().any(|l| l.contains("KYC_CEX_PRE_HACK_GAS")));
         assert!(rep.opsec_leaks.iter().any(|l| l.contains("CROSS_CHAIN_EOA_REUSE")));
+    }
+
+    #[test]
+    fn suppresses_eoa_reuse_and_timezone_for_create2_contracts() {
+        let mut rep = ForensicTraceReport {
+            subject_address: "0x0729e2a4716d9f7dd17858d5d504426d228697f7".to_string(),
+            primary_chain: Some(Chain::Ethereum),
+            is_contract: true,
+            cross_chain_presence: vec![
+                CrossChainFootprint {
+                    chain: Chain::Ethereum,
+                    native_balance: "0.0000 ETH".to_string(),
+                    tx_count: 1,
+                    is_contract: true,
+                },
+                CrossChainFootprint {
+                    chain: Chain::Base,
+                    native_balance: "0.0000 ETH".to_string(),
+                    tx_count: 1,
+                    is_contract: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let base_midnight_utc = 1_704_067_200u64;
+        let samples: Vec<u64> = (0..10).map(|h| base_midnight_utc + h * 3600).collect();
+        compute_timezone_and_opsec(&mut rep, &samples);
+        assert!(rep.estimated_operator_tz.is_none());
+        assert!(!rep.opsec_leaks.iter().any(|l| l.contains("CROSS_CHAIN_EOA_REUSE")));
     }
 }
