@@ -334,8 +334,19 @@ pub async fn trace_evm_address(
     // 6. Normalize labels consistently across all edges so Explorer quirks don't drop `[SafeProxy]` on duplicate addresses
     normalize_edge_labels(&mut rep);
 
-    // 7. 24h UTC operator timezone & OpSec leak fingerprinting
-    let activity_ts = collect_recent_tx_timestamps(http, bs_base, &eoa_anchor).await;
+    // 7. 24h UTC operator timezone & OpSec leak fingerprinting (strictly outgoing txs merged across all active chains)
+    let mut ts_futs = Vec::new();
+    for fp in &rep.cross_chain_presence {
+        if fp.tx_count > 0 {
+            if let Some(b) = blockscout_base(fp.chain) {
+                ts_futs.push(collect_recent_tx_timestamps(http, b, &eoa_anchor));
+            }
+        }
+    }
+    if ts_futs.is_empty() {
+        ts_futs.push(collect_recent_tx_timestamps(http, bs_base, &eoa_anchor));
+    }
+    let activity_ts: Vec<u64> = join_all(ts_futs).await.into_iter().flatten().collect();
     compute_timezone_and_opsec(&mut rep, &activity_ts);
 
     Ok(rep)
@@ -445,7 +456,14 @@ async fn find_earliest_eth_funding(
     addr: &str,
     hop: u32,
 ) -> Option<TraceEdge> {
+    // Minimum real gas funding threshold to filter out 0-ETH / 1-wei address-poisoning spam
+    let min_gas_wei: u128 = match chain {
+        Chain::Ethereum => 500_000_000_000_000, // 0.0005 ETH
+        _ => 50_000_000_000_000,                // 0.00005 ETH on L2s
+    };
+
     // 1. Check direct external incoming ETH transactions (`filter=to`)
+    let mut best_ext: Option<TraceEdge> = None;
     let ext_url = format!("{bs_base}/addresses/{addr}/transactions?filter=to");
     if let Ok(resp) = http
         .get(&ext_url)
@@ -454,10 +472,10 @@ async fn find_earliest_eth_funding(
         .await
     {
         if let Ok(list) = resp.json::<BsTxList>().await {
-            // Items are ordered newest-first; scan in reverse for the oldest positive ETH transfer
+            // Items are ordered newest-first; scan in reverse for the oldest real gas transfer
             for item in list.items.iter().rev() {
                 let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
-                if wei == 0 {
+                if wei < min_gas_wei {
                     continue;
                 }
                 let Some(from_p) = item.from.as_ref() else { continue };
@@ -470,7 +488,7 @@ async fn find_earliest_eth_funding(
                     from_p.ens_domain_name.as_deref(),
                     from_p.name.as_deref(),
                 );
-                return Some(TraceEdge {
+                best_ext = Some(TraceEdge {
                     direction: "backward_funding".to_string(),
                     hop,
                     chain,
@@ -484,11 +502,13 @@ async fn find_earliest_eth_funding(
                     timestamp: parse_iso_ts(item.timestamp.as_deref()),
                     note: "External ETH gas funding".to_string(),
                 });
+                break;
             }
         }
     }
 
-    // 2. Fallback: Check internal incoming ETH transactions (captures Tornado Cash / Railgun / Bridge relayer payouts!)
+    // 2. Check internal incoming ETH transactions (captures Tornado / Railgun / Bridge relayer payouts!)
+    let mut best_int: Option<TraceEdge> = None;
     let int_url = format!("{bs_base}/addresses/{addr}/internal-transactions?filter=to");
     if let Ok(resp) = http
         .get(&int_url)
@@ -499,7 +519,7 @@ async fn find_earliest_eth_funding(
         if let Ok(list) = resp.json::<BsTxList>().await {
             for item in list.items.iter().rev() {
                 let wei = parse_u128_dec(item.value.as_deref().unwrap_or("0"));
-                if wei == 0 {
+                if wei < min_gas_wei {
                     continue;
                 }
                 let Some(from_p) = item.from.as_ref() else { continue };
@@ -517,7 +537,7 @@ async fn find_earliest_eth_funding(
                     .clone()
                     .or_else(|| item.hash.clone())
                     .unwrap_or_default();
-                return Some(TraceEdge {
+                best_int = Some(TraceEdge {
                     direction: "backward_funding".to_string(),
                     hop,
                     chain,
@@ -531,11 +551,24 @@ async fn find_earliest_eth_funding(
                     timestamp: parse_iso_ts(item.timestamp.as_deref()),
                     note: "Internal ETH funding (contract/relayer/mixer)".to_string(),
                 });
+                break;
             }
         }
     }
 
-    None
+    // Return the earliest real gas funding transaction by timestamp
+    match (best_ext, best_int) {
+        (Some(ext), Some(int)) => {
+            if int.timestamp > 0 && (ext.timestamp == 0 || int.timestamp < ext.timestamp) {
+                Some(int)
+            } else {
+                Some(ext)
+            }
+        }
+        (Some(ext), None) => Some(ext),
+        (None, Some(int)) => Some(int),
+        (None, None) => None,
+    }
 }
 
 async fn find_sibling_recipients(
@@ -685,6 +718,10 @@ async fn collect_forward_outflows(
                     .as_ref()
                     .and_then(|m| m.symbol.clone())
                     .unwrap_or_else(|| "ERC20".to_string());
+                let is_spoofed_sym = !sym.is_ascii()
+                    || !sym.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '$' | '+' | '/')
+                    });
                 let raw_val = parse_u128_dec(
                     tt.total
                         .as_ref()
@@ -706,10 +743,15 @@ async fn collect_forward_outflows(
                     to_p.name.as_deref(),
                 );
                 let is_eoa = !to_p.is_contract.unwrap_or(false) && lookup_entity(&to_lc).is_none();
-                if is_eoa && largest_eoa_dest.is_none() {
+                if is_eoa && !is_spoofed_sym && largest_eoa_dest.is_none() {
                     largest_eoa_dest = Some((1, to_lc.clone()));
                 }
                 if edges.len() < 8 {
+                    let display_amt = if is_spoofed_sym {
+                        format!("{} [SPOOFED_TOKEN]", fmt_units(raw_val, dec, &sym))
+                    } else {
+                        fmt_units(raw_val, dec, &sym)
+                    };
                     edges.push(TraceEdge {
                         direction: "forward_outflow".to_string(),
                         hop,
@@ -719,10 +761,14 @@ async fn collect_forward_outflows(
                         from_label: lookup_entity(addr).map(|t| t.label.to_string()),
                         to_label: to_lbl,
                         asset: sym.clone(),
-                        amount_display: fmt_units(raw_val, dec, &sym),
+                        amount_display: display_amt,
                         tx_hash: tt.transaction_hash.clone().unwrap_or_default(),
                         timestamp: parse_iso_ts(tt.timestamp.as_deref()),
-                        note: "ERC-20 token outflow".to_string(),
+                        note: if is_spoofed_sym {
+                            "Spoofed / homoglyph ERC-20 token transfer".to_string()
+                        } else {
+                            "ERC-20 token outflow".to_string()
+                        },
                     });
                 }
             }

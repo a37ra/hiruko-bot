@@ -524,19 +524,23 @@ pub fn compute_timezone_and_opsec(rep: &mut ForensicTraceReport, extra_timestamp
         }
     };
 
-    for e in &rep.backward_hops {
-        record_ts(e.timestamp);
-    }
-    for e in &rep.forward_hops {
-        record_ts(e.timestamp);
-    }
+    // Count strictly outgoing operator timestamps (exclude incoming backward_hops spam!)
+    let mut seen_ts = std::collections::HashSet::new();
     for &ts in extra_timestamps {
-        record_ts(ts);
+        if seen_ts.insert(ts) {
+            record_ts(ts);
+        }
+    }
+    let subj_lc = rep.subject_address.to_ascii_lowercase();
+    for e in &rep.forward_hops {
+        if e.from.to_ascii_lowercase() == subj_lc && seen_ts.insert(e.timestamp) {
+            record_ts(e.timestamp);
+        }
     }
 
     rep.utc_hour_histogram = bins.clone();
 
-    // Estimate timezone when at least 6 timestamped txs exist and activity isn't uniform 24/7 bot traffic
+    // Estimate timezone when at least 6 outgoing timestamped txs exist and activity isn't uniform 24/7 bot traffic
     if total_samples >= 6 {
         let mut best_sleep_start = 0usize;
         let mut min_sleep_txs = u32::MAX;
@@ -566,11 +570,17 @@ pub fn compute_timezone_and_opsec(rep: &mut ForensicTraceReport, extra_timestamp
                 _ => "Pacific / Offset",
             };
             let sign = if signed_offset >= 0 { "+" } else { "" };
+            let conf_tag = if total_samples < 15 {
+                "low confidence, "
+            } else {
+                ""
+            };
             rep.estimated_operator_tz = Some(format!(
-                "UTC{}{} ({}) [7h quiet trough {:02}:00-{:02}:00 UTC, n={}]",
+                "UTC{}{} ({}) [{}7h quiet trough {:02}:00-{:02}:00 UTC, n={}]",
                 sign,
                 signed_offset,
                 region,
+                conf_tag,
                 best_sleep_start,
                 (best_sleep_start + 7) % 24,
                 total_samples

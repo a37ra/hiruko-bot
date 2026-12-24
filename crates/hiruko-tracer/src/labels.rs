@@ -66,6 +66,7 @@ const KNOWN_EVM_ENTITIES: &[(&str, &str, EntityCategory)] = &[
     ("0x5427fefa711eff984124bfbb1ab6fbf5e3da1820", "Celer cBridge", EntityCategory::Bridge),
     ("0x2796317b0ff8538f253012862c06787adfb8ceb6", "Synapse Bridge", EntityCategory::Bridge),
     ("0x3a23f943181408eac424116af7b7790c94cb97a5", "Socket Bungee Gateway", EntityCategory::Bridge),
+    ("0x2cff890f0378a11913b6129b2e97417a2c302680", "NEAR Intents: Bridge Hot Wallet", EntityCategory::Bridge),
     // --- Whitelisted High-Volume DeFi Routers (Suppress False Drain Alerts) ---
     ("0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad", "Uniswap UniversalRouter", EntityCategory::DefiRouter),
     ("0x66a9893cc07d91d95644aedd05d03f95e1dba8af", "Uniswap V4 UniversalRouter", EntityCategory::DefiRouter),
